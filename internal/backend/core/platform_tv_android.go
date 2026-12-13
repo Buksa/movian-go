@@ -475,40 +475,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 
 	chans := bs.tvLoadChannels()
 	if len(chans) == 0 {
-		// Empty provider — offer the input's own setup (e.g. the OEM
-		// DVB-T scan) through a plain directory row.
-		arch.AndroidTvSetVideoRect(0, 0, 0, 0)
-		model := pm.CreateEx(propRoot, "model", nil, false, false)
-		pm.SetStringEx(pm.CreateEx(model, "type", nil, false, false),
-			nil, "directory", propcore.StringUTF8)
-		meta := pm.CreateEx(model, "metadata", nil, false, false)
-		pm.SetStringEx(pm.CreateEx(meta, "title", nil, false, false),
-			nil, "Live TV", propcore.StringUTF8)
-		nodes := pm.CreateEx(model, "nodes", nil, false, false)
-		pm.SetIntEx(pm.CreateEx(model, "loading", nil, false, false),
-			nil, 0)
-		item := pm.CreateEx(nil, "", nil, false, false)
-		pm.SetStringEx(pm.CreateEx(item, "type", nil, false, false),
-			nil, "androidapp", propcore.StringUTF8)
-		im := pm.CreateEx(item, "metadata", nil, false, false)
-		pm.SetStringEx(pm.CreateEx(im, "title", nil, false, false),
-			nil, "Set up TV channels…", propcore.StringUTF8)
-		pm.SetStringEx(pm.CreateEx(im, "icon", nil, false, false),
-			nil, "skin://icons/ic_tv_48px.svg", propcore.StringUTF8)
-		es := pm.CreateEx(item, "eventSink", nil, false, false)
-		es.Subscribe(func(o any, et propcore.EventType, args ...any) {
-			if et != propcore.EventExtEvent {
-				return
-			}
-			for _, in := range bs.tvLoadInputs() {
-				if in.Setup {
-					arch.AndroidTvSetup(in.ID)
-					return
-				}
-			}
-		}, nil, propcore.SubNoInitialUpdate)
-		pm.SetParentEx(item, nodes, nil, "")
-		return nil
+		return tvEmptyGuidePage(bs, propRoot)
 	}
 
 	model := pm.CreateEx(propRoot, "model", nil, false, false)
@@ -569,15 +536,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	// tuned channel's now/next scalars, and a 24h event tree for every
 	// channel costs tens of megabytes of prop nodes on large lineups.
 	nodesProp := pm.CreateEx(model, "nodes", nil, false, false)
-	type chRow struct {
-		ch                tvChannel
-		xidx              int
-		gridcells         *propcore.Prop
-		sig               string
-		winStart, winStop *propcore.Prop
-		winTitle, winDesc *propcore.Prop
-	}
-	rows := make([]chRow, len(chans))
+	rows := make([]tvGuideRow, len(chans))
 	for i, ch := range chans {
 		item := pm.CreateEx(nil, "", nil, false, false)
 		im := pm.CreateEx(item, "metadata", nil, false, false)
@@ -610,426 +569,59 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	var cur atomic.Int32
 	cur.Store(-1)
 
-	// zapWriteNowNext — info-card EPG scalars for the tuned channel.
-	var zapWriteNowNext func(evs []epg.Event, now time.Time)
-	zapWriteNowNext = func(evs []epg.Event, now time.Time) {
-		u := now.Unix()
-		var curE, nextE *epg.Event
-		for i := range evs {
-			e := &evs[i]
-			if curE == nil && e.Start <= u && e.Stop > u {
-				curE = e
-				continue
-			}
-			if nextE == nil && e.Start > u {
-				nextE = e
-				break
-			}
-		}
-		setE := func(start, stop, title, desc *propcore.Prop,
-			e *epg.Event) {
-			if e == nil {
-				pm.SetIntEx(start, nil, 0)
-				pm.SetIntEx(stop, nil, 0)
-				pm.SetStringEx(title, nil, "", propcore.StringUTF8)
-				if desc != nil {
-					pm.SetStringEx(desc, nil, "", propcore.StringUTF8)
-				}
-				return
-			}
-			pm.SetIntEx(start, nil, int(e.Start))
-			pm.SetIntEx(stop, nil, int(e.Stop))
-			pm.SetStringEx(title, nil, e.Title, propcore.StringUTF8)
-			if desc != nil {
-				pm.SetStringEx(desc, nil, e.Desc, propcore.StringUTF8)
-			}
-		}
-		setE(znStart, znStop, znTitle, znDesc, curE)
-		setE(zxStart, zxStop, zxTitle, nil, nextE)
+	grid := &tvGrid{
+		bs:          bs,
+		pm:          pm,
+		rows:        rows,
+		cur:         &cur,
+		slotsProp:   gridslotsProp,
+		nowoffProp:  nowoffProp,
+		nowunixProp: nowunixProp,
+		znStart:     znStart,
+		znStop:      znStop,
+		znTitle:     znTitle,
+		znDesc:      znDesc,
+		zxStart:     zxStart,
+		zxStop:      zxStop,
+		zxTitle:     zxTitle,
 	}
-
-	// channelEvents — merged native+XMLTV schedule for one channel,
-	// window starting an hour in the past so the grid's past slot
-	// and the still-airing programme are covered.
-	channelEvents := func(ch tvChannel,
-		native map[int64][]epg.Event, g *epg.Guide,
-		now time.Time) []epg.Event {
-		from := now.Add(-time.Hour)
-		end := now.Add(24 * time.Hour)
-		evs := tvNativeEventsFor(native, ch, from, end)
-		if g != nil {
-			evs = tvMergeEvents(evs, g.EventsFor(ch.Name, from, end))
-		}
-		return evs
-	}
-
-	// fillGrid — rebuild ruler + per-channel gridcells, skipping
-	// channels whose rendered state is unchanged. The
-	// signature must include the window start: at half-hour
-	// boundaries the grid shifts even when the schedule does not.
-	// gridShift — manual horizontal scroll of the guide window in
-	// minutes (left/right in the grid), clamped to [0, 20h]: the
-	// rolling window covers the near past already and the schedule
-	// reaches ~24 h ahead, so shifting backwards makes little sense.
-	var gridShift atomic.Int64
-	var fillGrid func(native map[int64][]epg.Event, g *epg.Guide)
-	fillGrid = func(native map[int64][]epg.Event, g *epg.Guide) {
-		now := time.Now()
-		pm.SetIntEx(nowunixProp, nil, int(now.Unix()))
-		w0, _ := tvGridWindow(now)
-		w0 += gridShift.Load() * 60
-		pm.SetIntEx(nowoffProp, nil,
-			int((now.Unix()-w0)/60))
-		// Ruler — one 30-minute slot per cell.
-		pm.DestroyChilds(gridslotsProp)
-		for t := w0; t < w0+tvGridSpan; t += 1800 {
-			n := pm.CreateEx(nil, "", nil, false, false)
-			m := pm.CreateEx(n, "metadata", nil, false, false)
-			pm.SetIntEx(pm.CreateEx(m, "start", nil, false, false),
-				nil, int(t))
-			pm.SetIntEx(pm.CreateEx(m, "stop", nil, false, false),
-				nil, int(t+1800))
-			pm.SetIntEx(pm.CreateEx(m, "w", nil, false, false),
-				nil, 30)
-			pm.SetParentEx(n, gridslotsProp, nil, "")
-		}
-		for i := range rows {
-			evs := channelEvents(rows[i].ch, native, g, now)
-			sig := epgEventsSig(evs, now) +
-				fmt.Sprintf("@%d", w0)
-			if int(cur.Load()) == i {
-				zapWriteNowNext(evs, now)
-			}
-			if sig == rows[i].sig {
-				continue
-			}
-			rows[i].sig = sig
-			pm.DestroyChilds(rows[i].gridcells)
-			cells := tvGridCells(evs, now, gridShift.Load())
-			first := -1
-			curCell := -1
-			for ci, c := range cells {
-				if !c.Empty && first < 0 {
-					first = ci
-				}
-				if c.Cur {
-					curCell = ci
-				}
-				n := pm.CreateEx(nil, "", nil, false, false)
-				m := pm.CreateEx(n, "metadata", nil, false, false)
-				pm.SetStringEx(pm.CreateEx(m, "title", nil,
-					false, false), nil, c.Title, propcore.StringUTF8)
-				pm.SetIntEx(pm.CreateEx(m, "start", nil,
-					false, false), nil, int(c.Start))
-				pm.SetIntEx(pm.CreateEx(m, "stop", nil,
-					false, false), nil, int(c.Stop))
-				pm.SetIntEx(pm.CreateEx(m, "estart", nil,
-					false, false), nil, int(c.EStart))
-				pm.SetIntEx(pm.CreateEx(m, "estop", nil,
-					false, false), nil, int(c.EStop))
-				v := 0
-				if c.Cur {
-					v = 1
-				}
-				pm.SetIntEx(pm.CreateEx(m, "cur", nil,
-					false, false), nil, v)
-				v = 0
-				if c.Empty {
-					v = 1
-				}
-				pm.SetIntEx(pm.CreateEx(m, "empty", nil,
-					false, false), nil, v)
-				pm.SetIntEx(pm.CreateEx(m, "xidx", nil,
-					false, false), nil, rows[i].xidx)
-				pm.SetParentEx(n, rows[i].gridcells, nil, "")
-			}
-			// Strip programme — the cell on air now when it is
-			// inside the window (it is the one the row highlights),
-			// otherwise the first programme of the scrolled window.
-			sel := first
-			if curCell >= 0 {
-				sel = curCell
-			}
-			if sel >= 0 {
-				c := cells[sel]
-				pm.SetIntEx(rows[i].winStart, nil, int(c.EStart))
-				pm.SetIntEx(rows[i].winStop, nil, int(c.EStop))
-				pm.SetStringEx(rows[i].winTitle, nil, c.Title,
-					propcore.StringUTF8)
-				pm.SetStringEx(rows[i].winDesc, nil, c.Desc,
-					propcore.StringUTF8)
-			} else {
-				pm.SetIntEx(rows[i].winStart, nil, 0)
-				pm.SetIntEx(rows[i].winStop, nil, 0)
-				pm.SetStringEx(rows[i].winTitle, nil, "",
-					propcore.StringUTF8)
-				pm.SetStringEx(rows[i].winDesc, nil, "",
-					propcore.StringUTF8)
-			}
-		}
-	}
-
 	// Media info — same TvTrackInfo-based population the play page
 	// had (TvView bypasses the media pipeline).
-	miURL, miFormat, miVCodec, miFPS, miACodec, miInfo :=
-		(*propcore.Prop)(nil), (*propcore.Prop)(nil),
-		(*propcore.Prop)(nil), (*propcore.Prop)(nil),
-		(*propcore.Prop)(nil), (*propcore.Prop)(nil)
-	if global := pm.GetGlobal(); global != nil {
-		if media := pm.Find(global, "media"); media != nil {
-			if curP := pm.Find(media, "current"); curP != nil {
-				miURL = pm.CreateEx(curP, "url", nil, false, false)
-				im := pm.CreateEx(curP, "metadata", nil, false, false)
-				miFormat = pm.CreateEx(im, "format", nil, false, false)
-				iv := pm.CreateEx(curP, "video", nil, false, false)
-				miVCodec = pm.CreateEx(iv, "codec", nil, false, false)
-				miFPS = pm.CreateEx(curP, "fps", nil, false, false)
-				ia := pm.CreateEx(curP, "audio", nil, false, false)
-				miACodec = pm.CreateEx(ia, "codec", nil, false, false)
-				io := pm.CreateEx(curP, "io", nil, false, false)
-				miInfo = pm.CreateEx(io, "infoNodes", nil, false, false)
-				ivoid := func(p *propcore.Prop, name string) {
-					pm.SetVoidEx(pm.CreateEx(p, name, nil,
-						false, false), nil)
-				}
-				ivoid(iv, "bitrate")
-				ivoid(iv, "dqlen")
-				ivoid(ia, "bitrate")
-				ivoid(ia, "dqlen")
-				ivoid(curP, "avdiff")
-				ivoid(curP, "avdiffError")
-				if buf := pm.CreateEx(curP, "buffer", nil, false,
-					false); buf != nil {
-					ivoid(buf, "current")
-					ivoid(buf, "limit")
-					ivoid(buf, "delay")
-				}
-			}
-		}
-	}
-	miClear := func() {
-		for _, q := range []*propcore.Prop{miURL, miFormat, miVCodec,
-			miFPS, miACodec} {
-			if q != nil {
-				pm.SetVoidEx(q, nil)
-			}
-		}
-		if miInfo != nil {
-			pm.DestroyChilds(miInfo)
-		}
-	}
-	miAddInfo := func(title, info string) {
-		if miInfo == nil {
-			return
-		}
-		n := pm.CreateEx(nil, "", nil, false, false)
-		pm.SetStringEx(pm.CreateEx(n, "title", nil, false, false),
-			nil, title, propcore.StringUTF8)
-		pm.SetStringEx(pm.CreateEx(n, "info", nil, false, false),
-			nil, info, propcore.StringUTF8)
-		pm.SetParentEx(n, miInfo, nil, "")
-	}
-	miSetChannel := func(ch tvChannel) {
-		pm.SetStringEx(miURL, nil, tvPlayURL(ch), propcore.StringUTF8)
-		pm.SetStringEx(miFormat, nil, "Live TV", propcore.StringUTF8)
-		pm.DestroyChilds(miInfo)
-		miAddInfo("Channel", ch.Name)
-		miAddInfo("Input", ch.InputID)
-	}
+	mi := tvGuideMediaInfo(pm)
 
 	// ---- timeshift + tracks (same machinery the play page had) ----
-	var (
-		paused         atomic.Bool
-		tsStart, tsCur int64
-		tsPosMs        int64
-		tracks         []tvTrack
-		lastTracksRaw  string
-	)
+	var paused atomic.Bool
 
-	rebuildTrackNodes := func() {
-		pm.DestroyChilds(audioTracksProp)
-		pm.DestroyChilds(subTracksProp)
-		subOn := false
-		for _, t := range tracks {
-			if t.Type == tvTrackTypeSubtitle && t.Selected {
-				subOn = true
-			}
-		}
-		add := func(parent *propcore.Prop, id, title string, sel bool) {
-			n := pm.CreateEx(nil, "", nil, false, false)
-			pm.SetStringEx(pm.CreateEx(n, "trackId", nil, false, false),
-				nil, id, propcore.StringUTF8)
-			pm.SetStringEx(pm.CreateEx(n, "title", nil, false, false),
-				nil, title, propcore.StringUTF8)
-			s := 0
-			if sel {
-				s = 1
-			}
-			pm.SetIntEx(pm.CreateEx(n, "sel", nil, false, false), nil, s)
-			pm.SetParentEx(n, parent, nil, "")
-		}
-		add(subTracksProp, "", "Off", !subOn)
-		for _, t := range tracks {
-			switch t.Type {
-			case tvTrackTypeAudio:
-				add(audioTracksProp, t.ID, tvTrackTitle(t), t.Selected)
-			case tvTrackTypeSubtitle:
-				add(subTracksProp, t.ID, tvTrackTitle(t), t.Selected)
-			}
-		}
+	trk := &tvTracks{
+		pm:        pm,
+		audioProp: audioTracksProp,
+		subProp:   subTracksProp,
+		miVCodec:  mi.vcodec,
+		miFPS:     mi.fps,
+		miACodec:  mi.acodec,
 	}
 
-	refreshTracks := func() {
-		raw := arch.AndroidTvTracks()
-		if raw == "" || raw == lastTracksRaw {
-			return
-		}
-		lastTracksRaw = raw
-		var parsed []tvTrack
-		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-			return
-		}
-		tracks = parsed
-		rebuildTrackNodes()
-
-		var v *tvTrack
-		var au *tvTrack
-		for i := range tracks {
-			t := &tracks[i]
-			if t.Type == tvTrackTypeVideo && (v == nil || t.Selected) {
-				v = t
-			}
-			if t.Type == tvTrackTypeAudio && (au == nil || t.Selected) {
-				au = t
-			}
-		}
-		if v != nil {
-			codec := v.Enc
-			if codec == "" {
-				codec = "video"
-			}
-			if v.W > 0 && v.H > 0 {
-				codec = fmt.Sprintf("%s %dx%d", codec, v.W, v.H)
-			}
-			pm.SetStringEx(miVCodec, nil, codec, propcore.StringUTF8)
-			if v.FPS > 0 {
-				pm.SetFloatEx(miFPS, nil, float32(v.FPS))
-			}
-		}
-		if au != nil {
-			codec := strings.TrimSpace(au.Enc + " " + au.Lang)
-			if codec == "" {
-				codec = "audio"
-			}
-			if au.Ch > 0 {
-				codec = fmt.Sprintf("%s %dch", codec, au.Ch)
-			}
-			pm.SetStringEx(miACodec, nil, codec, propcore.StringUTF8)
-		}
-	}
-
-	selectTrack := func(typ int, id string) {
-		arch.AndroidTvSelectTrack(typ, id)
-		for i := range tracks {
-			if tracks[i].Type == typ {
-				tracks[i].Selected = tracks[i].ID == id
-			}
-		}
-		rebuildTrackNodes()
-	}
-
-	tsPoll := func() {
-		s := arch.AndroidTvTimeshift()
-		if s == "" {
-			return
-		}
-		var st, cu int64
-		if n, _ := fmt.Sscanf(s, "%d;%d", &st, &cu); n != 2 {
-			return
-		}
-		atomic.StoreInt64(&tsStart, st)
-		atomic.StoreInt64(&tsCur, cu)
-		now := time.Now().UnixMilli()
-		behind := now - cu
-		if behind < 0 {
-			behind = 0
-		}
-		buf := cu - st
-		if buf < 0 {
-			buf = 0
-		}
-		win := now - st
-		if win < buf {
-			win = buf
-		}
-		atomic.StoreInt64(&tsPosMs, buf)
-		pm.SetFloatEx(tsPosProp, nil, float32(buf)/1000)
-		pm.SetFloatEx(tsBufProp, nil, float32(win)/1000)
-		if behind < 3000 {
-			pm.SetStringEx(tsTextProp, nil,
-				fmt.Sprintf("LIVE · buffer %d:%02d",
-					buf/60000, buf/1000%60), propcore.StringUTF8)
-		} else {
-			pm.SetStringEx(tsTextProp, nil,
-				fmt.Sprintf("-%d:%02d · buffer %d:%02d",
-					behind/60000, behind/1000%60,
-					buf/60000, buf/1000%60), propcore.StringUTF8)
-		}
+	ts := &tvTimeshift{
+		pm:   pm,
+		posP: tsPosProp,
+		bufP: tsBufProp,
+		txtP: tsTextProp,
 	}
 
 	// ---- numeric zap ----
-	const numericZapTimeout = 1800 * time.Millisecond
-	const numericZapMaxDigits = 4
-	var zapMu sync.Mutex
-	var zapInput string
-	var zapSeq uint64
-	var zapTimer *time.Timer
-
-	zapClearLocked := func() {
-		zapInput = ""
-		zapSeq++
-		if zapTimer != nil {
-			zapTimer.Stop()
-			zapTimer = nil
-		}
-	}
-	zapCancel := func() {
-		zapMu.Lock()
-		had := zapInput != ""
-		zapClearLocked()
-		zapMu.Unlock()
-		if had {
-			pm.SetStringEx(numinputProp, nil, "", propcore.StringUTF8)
-		}
+	zap := &tvZap{bs: bs, chans: chans}
+	zap.onInput = func(s string) {
+		pm.SetStringEx(numinputProp, nil, s, propcore.StringUTF8)
 	}
 
-	zapLookup := func(input string) int {
-		iv, ierr := strconv.Atoi(input)
-		for i, ch := range chans {
-			num := strings.TrimSpace(ch.Number)
-			if num == "" {
-				num = strconv.Itoa(i + 1)
-			}
-			if num == input {
-				return i
-			}
-			if ierr == nil {
-				if nv, err := strconv.Atoi(num); err == nil && nv == iv {
-					return i
-				}
-			}
-		}
-		return -1
-	}
-
-	var trackTicks int32
+	var trackTicks atomic.Int32
 	var refreshEPG func()
 
 	tuneIdx := func(i int) {
 		if i < 0 || i >= len(chans) {
 			return
 		}
-		zapCancel()
+		zap.cancel()
 		cur.Store(int32(i))
 		ch := chans[i]
 		bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
@@ -1044,95 +636,23 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		pm.SetStringEx(zaptitleProp, nil, ch.Name, propcore.StringUTF8)
 		pm.SetStringEx(zapurlProp, nil, tvPlayURL(ch), propcore.StringUTF8)
 		bs.tvKvSet("lastChan", tvChanKey(ch))
-		if miURL != nil {
-			miSetChannel(ch)
+		if mi.url != nil {
+			mi.setChannel(ch)
 		}
 		arch.AndroidTvSetVideoRect(0, 0, 0, 0)
 		tvTunedKey = "" // force — dedup is for repeated identical zaps
 		bs.tvTuneChannel(ch)
-		atomic.StoreInt32(&trackTicks, 0)
+		trackTicks.Store(0)
 		paused.Store(false)
 		pm.SetIntEx(pausedProp, nil, 0)
 		refreshEPG()
 	}
-
-	zapCommit := func(seq uint64) {
-		zapMu.Lock()
-		if seq != zapSeq || zapInput == "" {
-			zapMu.Unlock()
-			return
-		}
-		input := zapInput
-		zapMu.Unlock()
-		if idx := zapLookup(input); idx >= 0 {
-			tuneIdx(idx)
-		} else {
-			bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
-				"numeric zap: no channel numbered %q", input)
-			zapCancel()
-		}
-	}
-
-	zapDigit := func(d int) {
-		zapMu.Lock()
-		if len(zapInput) >= numericZapMaxDigits {
-			zapMu.Unlock()
-			return
-		}
-		zapInput += string(rune('0' + d))
-		zapSeq++
-		seq := zapSeq
-		input := zapInput
-		if zapTimer != nil {
-			zapTimer.Stop()
-		}
-		zapTimer = time.AfterFunc(numericZapTimeout, func() {
-			zapCommit(seq)
-		})
-		zapMu.Unlock()
-		pm.SetStringEx(numinputProp, nil, input, propcore.StringUTF8)
-	}
+	zap.tune = tuneIdx
 
 	// ---- EPG refresh ----
 	var onGuide func(*epg.Guide)
-	var epgMu sync.Mutex
-	var lastNative map[int64][]epg.Event
-	var lastGuide *epg.Guide
 	refreshEPG = func() {
-		epgMu.Lock()
-		defer epgMu.Unlock()
-		native := bs.tvLoadNativeEPG()
-		g := bs.tvGuideGet(chans, onGuide)
-		lastNative, lastGuide = native, g
-		fillGrid(native, g)
-	}
-	// Minute ticks must advance the rolling window and programme
-	// progress, but that does not require dumping and unmarshalling the
-	// provider's whole programme table every time. Use the cached
-	// schedule here; refreshEPG re-reads the provider on a slower clock.
-	refreshEPGCache := func() {
-		epgMu.Lock()
-		defer epgMu.Unlock()
-		fillGrid(lastNative, lastGuide)
-	}
-	// gridShiftBy — cheap window re-render on left/right scroll:
-	// reuses the last fetched schedule instead of re-querying the
-	// provider on every key repeat.
-	gridShiftBy := func(d int64) {
-		epgMu.Lock()
-		defer epgMu.Unlock()
-		v := gridShift.Load() + d
-		if v < 0 {
-			v = 0
-		}
-		if v > 20*60 {
-			v = 20 * 60
-		}
-		if v == gridShift.Load() && d != 0 {
-			return
-		}
-		gridShift.Store(v)
-		fillGrid(lastNative, lastGuide)
+		grid.refreshEPG(chans, onGuide)
 	}
 	onGuide = func(g *epg.Guide) {
 		refreshEPG()
@@ -1179,8 +699,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	// Poll timeshift once a second; refresh tracks in the seconds
 	// after each tune; re-read the schedule every minute.
 	done := make(chan struct{})
-	var epgTicks int32
-	var nativeEPGTicks int32
+	var epgTicks atomic.Int32
+	var nativeEPGTicks atomic.Int32
 	go func() {
 		for {
 			select {
@@ -1188,18 +708,18 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				return
 			case <-time.After(time.Second):
 				if int(cur.Load()) >= 0 {
-					tsPoll()
+					ts.poll()
 				}
-				if atomic.AddInt32(&trackTicks, 1) <= 15 {
-					refreshTracks()
+				if trackTicks.Add(1) <= 15 {
+					trk.refresh()
 				}
-				if atomic.AddInt32(&epgTicks, 1) >= 60 {
-					atomic.StoreInt32(&epgTicks, 0)
-					if atomic.AddInt32(&nativeEPGTicks, 1) >= 15 {
-						atomic.StoreInt32(&nativeEPGTicks, 0)
+				if epgTicks.Add(1) >= 60 {
+					epgTicks.Store(0)
+					if nativeEPGTicks.Add(1) >= 15 {
+						nativeEPGTicks.Store(0)
 						refreshEPG()
 					} else {
-						refreshEPGCache()
+						grid.refreshCache()
 					}
 				}
 			}
@@ -1216,24 +736,61 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 			return
 		}
 		ms := int64(v * 1000)
-		diff := ms - atomic.LoadInt64(&tsPosMs)
+		diff := ms - ts.posMs.Load()
 		if diff < 0 {
 			diff = -diff
 		}
-		start := atomic.LoadInt64(&tsStart)
+		start := ts.start.Load()
 		if diff <= 1500 || start <= 0 {
 			return
 		}
 		arch.AndroidTvSeekTo(start + ms)
 	}, nil, propcore.SubNoInitialUpdate)
 
+	// TIF audio is rendered by the TV input session and bypasses
+	// Movian's PCM mixer. Keep the canonical mastervolume UI, but while
+	// this page exists translate its deltas into STREAM_MUSIC steps.
+	var volumeSub, muteSub *propcore.Subscription
+	if global := pm.GetGlobal(); global != nil {
+		if audio := pm.Find(global, "audio"); audio != nil {
+			if mv := pm.Find(audio, "mastervolume"); mv != nil {
+				lastVolume := pm.GetFloat(mv, 0)
+				volumeSub = mv.Subscribe(func(o any, et propcore.EventType, args ...any) {
+					if et != propcore.EventSetFloat || len(args) == 0 {
+						return
+					}
+					v, ok := args[0].(float32)
+					if !ok {
+						return
+					}
+					delta := v - lastVolume
+					lastVolume = v
+					switch {
+					case delta > 0:
+						arch.AndroidTvVolumeAdjust(1)
+					case delta < 0:
+						arch.AndroidTvVolumeAdjust(-1)
+					}
+				}, nil, propcore.SubNoInitialUpdate)
+			}
+			if mm := pm.Find(audio, "mastermute"); mm != nil {
+				muteSub = mm.Subscribe(func(o any, et propcore.EventType, args ...any) {
+					v, deliver := propcore.TrampolineInt(et, args, true)
+					if deliver {
+						arch.AndroidTvVolumeMute(v != 0)
+					}
+				}, nil, propcore.SubNoInitialUpdate)
+			}
+		}
+	}
+
 	es := pm.CreateEx(model, "eventSink", nil, false, false)
 	es.Subscribe(func(o any, et propcore.EventType, args ...any) {
 		if et != propcore.EventExtEvent || len(args) == 0 {
 			return
 		}
-		e, ok := args[0].(*event.Event)
-		if !ok {
+		e := event.BaseEvent(args[0])
+		if e == nil {
 			return
 		}
 		switch {
@@ -1266,9 +823,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 			pm.SetIntEx(pausedProp, nil, v)
 			arch.AndroidTvPause(p)
 		case e.IsAction(event.ACTION_SEEK_BACKWARD):
-			tsPoll()
-			start, cu := atomic.LoadInt64(&tsStart),
-				atomic.LoadInt64(&tsCur)
+			ts.poll()
+			start, cu := ts.start.Load(), ts.cur.Load()
 			if cu-start > 5000 {
 				t := cu - 30000
 				if t < start {
@@ -1277,8 +833,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				arch.AndroidTvSeekTo(t)
 			}
 		case e.IsAction(event.ACTION_SEEK_FORWARD):
-			tsPoll()
-			t := atomic.LoadInt64(&tsCur) + 30000
+			ts.poll()
+			t := ts.cur.Load() + 30000
 			if now := time.Now().UnixMilli(); t > now {
 				t = now
 			}
@@ -1286,26 +842,26 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		case e.Type == event.EVENT_DYNAMIC_ACTION:
 			switch payload := e.Payload; {
 			case strings.HasPrefix(payload, "selaudio:"):
-				selectTrack(tvTrackTypeAudio, payload[9:])
+				trk.selectTrack(tvTrackTypeAudio, payload[9:])
 			case strings.HasPrefix(payload, "selsub:"):
-				selectTrack(tvTrackTypeSubtitle, payload[7:])
+				trk.selectTrack(tvTrackTypeSubtitle, payload[7:])
 			case strings.HasPrefix(payload, "watch:"):
 				if idx, err := strconv.Atoi(payload[6:]); err == nil {
 					tuneIdx(idx)
 				}
 			case payload == "gridfwd":
-				gridShiftBy(30)
+				grid.shiftBy(30)
 			case payload == "gridback":
-				gridShiftBy(-30)
+				grid.shiftBy(-30)
 			case payload == "gridhome":
-				if gridShift.Load() != 0 {
-					gridShiftBy(-gridShift.Load())
+				if grid.shift.Load() != 0 {
+					grid.shiftBy(-grid.shift.Load())
 				}
 			}
 		case e.Type == event.EVENT_UNICODE:
 			if ei, ok := e.Concrete().(*event.EventInt); ok &&
 				ei.Val >= '0' && ei.Val <= '9' {
-				zapDigit(ei.Val - '0')
+				zap.digit(ei.Val - '0')
 			}
 		}
 	}, nil, propcore.SubNoInitialUpdate)
@@ -1333,7 +889,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				stopped = true
 				arch.AndroidTvUntune()
 				tvTunedKey = ""
-				miClear()
+				mi.clear()
 			}
 		}, nil, propcore.SubNoInitialUpdate)
 	}
@@ -1341,14 +897,20 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	propRoot.Subscribe(func(o any, et propcore.EventType, args ...any) {
 		if et == propcore.EventDestroyed {
 			close(done)
-			zapMu.Lock()
-			zapClearLocked()
-			zapMu.Unlock()
+			if volumeSub != nil {
+				volumeSub.Unsubscribe()
+			}
+			if muteSub != nil {
+				muteSub.Unsubscribe()
+			}
+			zap.mu.Lock()
+			zap.clearLocked()
+			zap.mu.Unlock()
 			if selSub != nil {
 				selSub.Unsubscribe()
 			}
 			bs.tvRelease()
-			miClear()
+			mi.clear()
 		}
 	}, nil, propcore.SubNoInitialUpdate|propcore.SubFlagTrackDestroy)
 

@@ -33,7 +33,12 @@ public class Apps {
 
     public static void init(Context c) {
         ctx = c.getApplicationContext();
-        iconDir = new File(c.getCacheDir(), "appicons");
+        // filesDir, not cacheDir: bookmarks reference these PNGs by
+        // path and the system can wipe the cache at any time, which
+        // would blank the bookmark icons until the apps page happens
+        // to be opened again. filesDir survives exactly as long as the
+        // bookmarks themselves do.
+        iconDir = new File(c.getFilesDir(), "appicons");
         iconDir.mkdirs();
     }
 
@@ -104,8 +109,22 @@ public class Apps {
         if (ctx == null)
             return false;
         Intent i = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
-        if (i == null)
-            return false;
+        if (i == null) {
+            // TV-only apps (e.g. Prime Video) declare just a leanback
+            // launcher entry; getLaunchIntentForPackage only looks up
+            // the plain LAUNCHER category and comes back null.
+            Intent lean = new Intent(Intent.ACTION_MAIN);
+            lean.addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
+            lean.setPackage(pkg);
+            android.content.pm.ResolveInfo ri =
+                ctx.getPackageManager().resolveActivity(lean, 0);
+            if (ri == null)
+                return false;
+            i = new Intent(Intent.ACTION_MAIN);
+            i.addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
+            i.setClassName(ri.activityInfo.packageName,
+                           ri.activityInfo.name);
+        }
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             ctx.startActivity(i);
