@@ -301,11 +301,12 @@ jobs:
       - name: Build movian-go-rpi
         run: make rpi RPI_TAGS="rpi connman mgos webpopup libcec"
 
-  # macOS runners bill at 10x on private repos — keep darwin compile
-  # coverage but only on manual dispatch; releases still cover macOS.
+  # macOS runs only on manual dispatch, because its runners are often
+  # unavailable and hold up PRs; releases still cover macOS.
   macos:
     name: macOS (webpopup+cef)
-    # Public repo: macOS runners are free, so run on every staging PR.
+    # Manual dispatch only: macOS runners are often unavailable and hold up PRs.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
