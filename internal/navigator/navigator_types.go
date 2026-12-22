@@ -2,6 +2,7 @@ package navigator
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/czz/movian-go/internal/trace"
 
@@ -168,6 +169,9 @@ type NavigatorSystem struct {
 	eventMgr         *event.EventManager
 	ts               *trace.TraceSystem // C: trace() global — injected
 	reloadDevPlugins func()
+	reloadPluginsMu  sync.Mutex // Shared PluginManager callbacks must not overlap across navigators.
+	reloadStopped    atomic.Bool
+	reloadWG         sync.WaitGroup // Tests may await workers; Fini must not wait on plugin code.
 
 	// gconf — C: gconf_t fields navigator reads (enable_nav_always_close).
 	gconf *gconf.T

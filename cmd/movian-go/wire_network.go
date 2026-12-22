@@ -89,9 +89,11 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 	// 25. plugins_init(gconf.devplugins) — C: plugins.c:1410-1447
 	// Synchronous setup: root props, repo config, dev plugins.
 	pluginManager := plugins.NewPluginManager(ctx.usageReporter, ctx.notifMgr, ctx.store)
-	ctx.navSystem.SetDevPluginReloader(func() {
-		_ = plugins.ReloadDevPlugin(context.Background(), pluginManager)
-	})
+	if len(gc.DevPlugins) != 0 {
+		ctx.navSystem.SetDevPluginReloader(func() {
+			_ = plugins.ReloadDevPlugin(context.Background(), pluginManager)
+		})
+	}
 	pluginManager.SetTraceSystem(traceSystem)
 	pluginManager.SetPropPageManager(ctx.propPageManager)
 	pluginManager.SetPropManager(ctx.propManager)

@@ -322,6 +322,8 @@ func (ns *NavigatorSystem) NavEventSinkProp() *propcore.Prop {
 // C: nav_fini (navigator.c:428-437) — iterates ALL navigators and closes
 // all pages in each.
 func (ns *NavigatorSystem) Fini() {
+	ns.reloadStopped.Store(true)
+
 	ns.navMutex.Lock()
 	defer ns.navMutex.Unlock()
 
