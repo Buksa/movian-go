@@ -19,10 +19,12 @@ type platformState struct {
 	connman     *connman.System // owned connman instance (rpi+connman only)
 }
 
-// platformEarlyStart — C: linux_init() (linux_misc.c:156-161) —
+// platformEarlyStart — C: linux_init() (linux_misc.c) —
 // get_device_id() (eth0 MAC-MD5 → gconf.device_id), linux_trap_init(),
-// gconf.concurrency = get_system_concurrency().
+// gconf.concurrency = get_system_concurrency(). allowMdevGDB comes first,
+// as allow_mdev_gdb() does in Buksa/movian's linux_init().
 func platformEarlyStart(ctx *appContext) {
+	allowMdevGDB()
 	ctx.platform.linuxSystem = arch.NewLinuxSystem()
 	// C: rpi_main.c main() — platform steps between fpscr and linux_init
 	// (revision detect, cap check, bcm_host_init, framerate, vcos log).
