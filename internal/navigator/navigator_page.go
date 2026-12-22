@@ -653,18 +653,28 @@ func (ns *NavigatorSystem) reloadCurrentPage() {
 	if nav == nil {
 		return
 	}
-	navReloadCurrent(nav)
+	navReloadCurrent(nav, nil)
 }
 
 // navReloadCurrent reloads the navigator's current page.
 // C: nav_reload_current (navigator.c:862-874).
 // Caller must NOT hold nav.mutex.
-func navReloadCurrent(nav *Navigator) {
+func navReloadCurrent(nav *Navigator, beforeReload func()) {
 	nav.mutex.Lock()
-	defer nav.mutex.Unlock()
-
 	np := nav.current
 	if np == nil {
+		nav.mutex.Unlock()
+		return
+	}
+	nav.mutex.Unlock()
+
+	if beforeReload != nil {
+		beforeReload()
+	}
+
+	nav.mutex.Lock()
+	defer nav.mutex.Unlock()
+	if nav.current != np {
 		return
 	}
 

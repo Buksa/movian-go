@@ -44,6 +44,11 @@ func (ns *NavigatorSystem) SetTraceSystem(ts *trace.TraceSystem) {
 	ns.routeSystem.ts = ts
 }
 
+// SetDevPluginReloader injects the configured development-plugin reload action.
+func (ns *NavigatorSystem) SetDevPluginReloader(reload func()) {
+	ns.reloadDevPlugins = reload
+}
+
 // SetStore injects the htsmsg store (C: global htsmsg_store —
 // bookmarks persistence). Must run before navigators are created.
 func (ns *NavigatorSystem) SetStore(st *htsmsg.Store) { ns.store = st }

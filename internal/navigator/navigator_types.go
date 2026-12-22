@@ -155,18 +155,19 @@ type NavigatorSystem struct {
 	defaultNavigator *Navigator
 	// navigators is the list of all navigators, matching C's global
 	// `navigators` list (navigator.c:243: LIST_INSERT_HEAD(&navigators, ...)).
-	navigators    []*Navigator
-	navMutex      sync.Mutex
-	initialized   bool
-	propMgr       *propcore.PropManager
-	serviceSystem *service.ServiceSystem
-	store         *htsmsg.Store    // C: global htsmsg_store — injected
-	kvstore       *kvstore.KVStore // C: global kvstore_* — injected
-	backendSystem *core.BackendSystem
-	settingsMgr   settingscore.SettingsProvider
-	routeSystem   *RouteSystem
-	eventMgr      *event.EventManager
-	ts            *trace.TraceSystem // C: trace() global — injected
+	navigators       []*Navigator
+	navMutex         sync.Mutex
+	initialized      bool
+	propMgr          *propcore.PropManager
+	serviceSystem    *service.ServiceSystem
+	store            *htsmsg.Store    // C: global htsmsg_store — injected
+	kvstore          *kvstore.KVStore // C: global kvstore_* — injected
+	backendSystem    *core.BackendSystem
+	settingsMgr      settingscore.SettingsProvider
+	routeSystem      *RouteSystem
+	eventMgr         *event.EventManager
+	ts               *trace.TraceSystem // C: trace() global — injected
+	reloadDevPlugins func()
 
 	// gconf — C: gconf_t fields navigator reads (enable_nav_always_close).
 	gconf *gconf.T
