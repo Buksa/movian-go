@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -569,14 +570,19 @@ func TestProxyLoopbackConnectWiresInputAndStopsHandshakeTimer(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(serverConn)
+	var request strings.Builder
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			t.Fatalf("read proxy upgrade request: %v", err)
 		}
+		request.WriteString(line)
 		if line == "\r\n" {
 			break
 		}
+	}
+	if !strings.HasPrefix(request.String(), "GET /api/stpp HTTP/1.1\r\n") {
+		t.Fatalf("proxy upgrade request = %q, want /api/stpp", request.String())
 	}
 
 	hello := make([]byte, 18)
