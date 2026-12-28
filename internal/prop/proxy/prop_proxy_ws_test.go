@@ -243,6 +243,86 @@ func TestProxyConnectedArmsHandshakeTimer(t *testing.T) {
 		t.Fatal("successful proxy connect left handshake timer disarmed")
 	}
 }
+func TestProxyAddChildSelectedUsesSubscribedRootWithoutValueProp(t *testing.T) {
+	pm := propcore.NewPropManager()
+	oldPM := proxyDeps.pm
+	proxyDeps.pm = pm
+	t.Cleanup(func() { proxyDeps.pm = oldPM })
+
+	ppc := &ProxyConnection{
+		refCount:   1,
+		aio:        proxyTestAsyncIO(),
+		subTrees:   make(map[*propcore.Subscription]map[uint32]*propcore.Prop),
+		subTargets: make(map[*propcore.Subscription]*propcore.Prop),
+		meta:       make(map[*propcore.Prop]*proxyMeta),
+	}
+	ppc.outq.HtsbufQueueSetup(0)
+	root := pm.CreateEx(pm.GetGlobal(), "remote", nil, false, false)
+	root.SetProxyID(0)
+	root.SetPropType(propcore.PropTypeProxy)
+	root.SetProxyConnection(ppc)
+	ppc.root = root
+	ppc.meta[root] = &proxyMeta{}
+
+	type notification struct {
+		event  propcore.EventType
+		child  *propcore.Prop
+		parent *propcore.Prop
+	}
+	got := make(chan notification, 2)
+	sub := root.Subscribe(func(_ any, propEvent propcore.EventType, args ...any) {
+		if len(args) < 2 {
+			return
+		}
+		switch propEvent {
+		case propcore.EventAddChild:
+			child, _ := args[0].(*propcore.Prop)
+			parent, _ := args[1].(*propcore.Prop)
+			got <- notification{event: propEvent, child: child, parent: parent}
+		case propcore.EventSelectChild:
+			child, _ := args[0].(*propcore.Prop)
+			parent, _ := args[1].(*propcore.Prop)
+			got <- notification{event: propEvent, child: child, parent: parent}
+		}
+	}, nil, propcore.SubFlagInternal|propcore.SubNoInitialUpdate)
+
+	ppc.wsInputNotify([]byte{MGPPSetDir, byte(sub.GetProxySubID()), 0, 0, 0})
+	ppc.wsInputNotify([]byte{MGPPAddChildSelected, byte(sub.GetProxySubID()), 0, 0, 0, 1, 0, 0, 0})
+
+	var first *propcore.Prop
+	select {
+	case event := <-got:
+		if event.event != propcore.EventAddChild || event.parent != root || event.child == nil {
+			t.Fatalf("selected child notification = %#v, want child added under root %p",
+				event, root)
+		}
+		first = event.child
+	default:
+		t.Fatal("selected child notification did not reach the subscriber")
+	}
+	if got := root.GetSelectedChild(); got != first {
+		t.Fatalf("selected child = %p, notification child = %p", got, first)
+	}
+
+	ppc.mu.Lock()
+	second := ppc.propProxyMake(2, sub, nil, nil)
+	ppc.mu.Unlock()
+
+	ppc.wsInputNotify([]byte{MGPPSelectChild, byte(sub.GetProxySubID()), 0, 0, 0, 2, 0, 0, 0})
+	select {
+	case event := <-got:
+		if event.event != propcore.EventSelectChild || event.parent != root || event.child != second {
+			t.Fatalf("selection notification = %#v, want second child %p under root %p",
+				event, second, root)
+		}
+	default:
+		t.Fatal("selection change did not reach the subscriber")
+	}
+	if got := root.GetSelectedChild(); got != second {
+		t.Fatalf("selected child after change = %p, want second child %p", got, second)
+	}
+}
+
 func TestProxyLoopbackConnectWiresInputAndStopsHandshakeTimer(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
