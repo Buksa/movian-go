@@ -5,11 +5,14 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/czz/movian-go/internal/api/mgpp"
 	"github.com/czz/movian-go/internal/asyncio"
+	"github.com/czz/movian-go/internal/event"
 	"github.com/czz/movian-go/internal/misc"
 	netcore "github.com/czz/movian-go/internal/networking/core"
 	propcore "github.com/czz/movian-go/internal/prop"
@@ -243,6 +246,266 @@ func TestProxyConnectedArmsHandshakeTimer(t *testing.T) {
 		t.Fatal("successful proxy connect left handshake timer disarmed")
 	}
 }
+func TestProxyControlFramesRoundTripThroughMgpp(t *testing.T) {
+	pm := propcore.NewPropManager()
+	navigators := pm.CreateEx(pm.GetGlobal(), "navigators", nil, false, false)
+	current := pm.CreateEx(navigators, "current", nil, false, false)
+	username := pm.CreateEx(current, "username", nil, false, false)
+	eventSink := pm.CreateEx(current, "eventSink", nil, false, false)
+	pages := pm.CreateEx(current, "pages", nil, false, false)
+	home := pm.CreateEx(pages, "home", nil, false, false)
+	item := pm.CreateEx(current, "item", nil, false, false)
+	parent := pm.CreateEx(current, "parent", nil, false, false)
+
+	oldPM, oldEM := proxyDeps.pm, proxyDeps.em
+	proxyDeps.pm = pm
+	em := event.NewEventManager(pm)
+	proxyDeps.em = em
+	t.Cleanup(func() {
+		proxyDeps.pm, proxyDeps.em = oldPM, oldEM
+	})
+
+	ppc := &ProxyConnection{
+		refCount:   1,
+		aio:        proxyTestAsyncIO(),
+		subTrees:   make(map[*propcore.Subscription]map[uint32]*propcore.Prop),
+		subTargets: make(map[*propcore.Subscription]*propcore.Prop),
+		meta:       make(map[*propcore.Prop]*proxyMeta),
+	}
+	ppc.outq.HtsbufQueueSetup(0)
+	username.SetProxyID(0)
+	eventSink.SetProxyID(0)
+	home.SetProxyID(0)
+	item.SetProxyID(0)
+	parent.SetProxyID(0)
+	ppc.meta[username] = &proxyMeta{pfx: []string{"navigators", "current", "username"}}
+	ppc.meta[eventSink] = &proxyMeta{pfx: []string{"navigators", "current", "eventSink"}}
+	ppc.meta[home] = &proxyMeta{pfx: []string{"navigators", "current", "pages", "home"}}
+	ppc.meta[item] = &proxyMeta{pfx: []string{"navigators", "current", "item"}}
+	ppc.meta[parent] = &proxyMeta{pfx: []string{"navigators", "current", "parent"}}
+
+	server := mgpp.NewMgpp(pm, nil)
+	server.HelloedOK = true
+
+	ppc.ProxySetString(username, "remote-user", 0)
+	frame := takeProxyTestPayload(t, ppc)
+	if err := mgpp.MgppHandleBinary(server, nil, frame); err != nil {
+		t.Fatalf("proxy SET round-trip failed: %v", err)
+	}
+	if got := username.GetString(); got != "remote-user" {
+		t.Fatalf("proxy SET value = %q, want remote-user", got)
+	}
+
+	received := false
+	sub := eventSink.Subscribe(func(_ any, propEvent propcore.EventType, args ...any) {
+		if propEvent != propcore.EventExtEvent || len(args) == 0 {
+			return
+		}
+		e, ok := args[0].(*event.Event)
+		if !ok || e.Type != event.EVENT_ACTION_VECTOR ||
+			len(e.Actions) != 1 || e.Actions[0] != event.ACTION_NAV_BACK {
+			t.Errorf("proxy EVENT payload = %#v, want Back action", args[0])
+			return
+		}
+		received = true
+	}, nil, propcore.SubFlagInternal|propcore.SubNoInitialUpdate)
+	t.Cleanup(func() { pm.Unsubscribe(sub) })
+
+	action := em.CreateActionMulti([]event.ActionType{event.ACTION_NAV_BACK})
+	ppc.ProxySendExtEvent(eventSink, event.BaseEvent(action))
+	action.Release()
+	frame = takeProxyTestPayload(t, ppc)
+	if err := mgpp.MgppHandleBinary(server, nil, frame); err != nil {
+		t.Fatalf("proxy EVENT round-trip failed: %v", err)
+	}
+	if !received {
+		t.Fatal("proxy EVENT did not reach the named event sink")
+	}
+	pm.Unsubscribe(sub)
+
+	var gotOpenURL *event.EventOpenURL
+	openURLSub := eventSink.Subscribe(func(_ any, propEvent propcore.EventType, args ...any) {
+		if propEvent != propcore.EventExtEvent || len(args) == 0 {
+			return
+		}
+		e, ok := args[0].(*event.Event)
+		if ok && e.Type == event.EVENT_OPENURL {
+			got, ok := event.ConcreteOf(e).(*event.EventOpenURL)
+			if !ok {
+				t.Errorf("proxy OPENURL event is %T, want *event.EventOpenURL", event.ConcreteOf(e))
+				return
+			}
+			gotOpenURL = got
+		}
+	}, nil, propcore.SubFlagInternal|propcore.SubNoInitialUpdate)
+	t.Cleanup(func() { pm.Unsubscribe(openURLSub) })
+
+	openURL := em.CreateOpenURLArgs(&event.EventOpenURLArgs{
+		URL:         "file:///remote",
+		View:        "view:test",
+		ItemModel:   item,
+		ParentModel: parent,
+		How:         "replace",
+		ParentURL:   "file:///parent",
+	})
+	ppc.ProxySendExtEvent(eventSink, event.BaseEvent(openURL))
+	openURL.Release()
+	frame = takeProxyTestPayload(t, ppc)
+	if err := mgpp.MgppHandleBinary(server, nil, frame); err != nil {
+		t.Fatalf("proxy OPENURL round-trip failed: %v", err)
+	}
+	if gotOpenURL == nil || gotOpenURL.URL != "file:///remote" || gotOpenURL.View != "view:test" ||
+		gotOpenURL.ItemModel != item || gotOpenURL.ParentModel != parent ||
+		gotOpenURL.How != "replace" || gotOpenURL.ParentURL != "file:///parent" {
+		t.Fatalf("proxy OPENURL = %#v, want all six C fields", gotOpenURL)
+	}
+
+	var gotTrackID string
+	var gotTrackManual bool
+	trackSub := eventSink.Subscribe(func(_ any, propEvent propcore.EventType, args ...any) {
+		if propEvent != propcore.EventExtEvent || len(args) == 0 {
+			return
+		}
+		e, ok := args[0].(*event.Event)
+		if !ok || e.Type != event.EVENT_SELECT_AUDIO_TRACK {
+			return
+		}
+		selected, ok := event.ConcreteOf(e).(*event.EventSelectTrack)
+		if !ok {
+			t.Errorf("proxy SELECT_AUDIO_TRACK event is %T, want *event.EventSelectTrack", event.ConcreteOf(e))
+			return
+		}
+		gotTrackID, gotTrackManual = selected.ID, selected.Manual
+	}, nil, propcore.SubFlagInternal|propcore.SubNoInitialUpdate)
+	t.Cleanup(func() { pm.Unsubscribe(trackSub) })
+
+	trackEvent := em.CreateSelectTrack("ac3", event.EVENT_SELECT_AUDIO_TRACK, true)
+	ppc.ProxySendExtEvent(eventSink, event.BaseEvent(trackEvent))
+	trackEvent.Release()
+	frame = takeProxyTestPayload(t, ppc)
+	if err := mgpp.MgppHandleBinary(server, nil, frame); err != nil {
+		t.Fatalf("proxy SELECT_AUDIO_TRACK round-trip failed: %v", err)
+	}
+	if gotTrackID != "ac3" || !gotTrackManual {
+		t.Fatalf("proxy SELECT_AUDIO_TRACK = (%q, %t), want (ac3, true)", gotTrackID, gotTrackManual)
+	}
+
+	ppc.ProxySelect(home)
+	frame = takeProxyTestPayload(t, ppc)
+	if err := mgpp.MgppHandleBinary(server, nil, frame); err != nil {
+		t.Fatalf("proxy SELECT round-trip failed: %v", err)
+	}
+	if got := pages.GetSelectedChild(); got != home {
+		t.Fatalf("proxy SELECT child = %p, want home %p", got, home)
+	}
+}
+
+func TestProxyAddChildSelectedUsesSubscribedRootWithoutValueProp(t *testing.T) {
+	pm := propcore.NewPropManager()
+	oldPM := proxyDeps.pm
+	proxyDeps.pm = pm
+	t.Cleanup(func() { proxyDeps.pm = oldPM })
+
+	ppc := &ProxyConnection{
+		refCount:   1,
+		aio:        proxyTestAsyncIO(),
+		subTrees:   make(map[*propcore.Subscription]map[uint32]*propcore.Prop),
+		subTargets: make(map[*propcore.Subscription]*propcore.Prop),
+		meta:       make(map[*propcore.Prop]*proxyMeta),
+	}
+	ppc.outq.HtsbufQueueSetup(0)
+	root := pm.CreateEx(pm.GetGlobal(), "remote", nil, false, false)
+	root.SetProxyID(0)
+	root.SetPropType(propcore.PropTypeProxy)
+	root.SetProxyConnection(ppc)
+	ppc.root = root
+	ppc.meta[root] = &proxyMeta{}
+
+	type notification struct {
+		event  propcore.EventType
+		child  *propcore.Prop
+		parent *propcore.Prop
+	}
+	got := make(chan notification, 2)
+	sub := root.Subscribe(func(_ any, propEvent propcore.EventType, args ...any) {
+		if len(args) < 2 {
+			return
+		}
+		switch propEvent {
+		case propcore.EventAddChild:
+			child, _ := args[0].(*propcore.Prop)
+			parent, _ := args[1].(*propcore.Prop)
+			got <- notification{event: propEvent, child: child, parent: parent}
+		case propcore.EventSelectChild:
+			child, _ := args[0].(*propcore.Prop)
+			parent, _ := args[1].(*propcore.Prop)
+			got <- notification{event: propEvent, child: child, parent: parent}
+		}
+	}, nil, propcore.SubFlagInternal|propcore.SubNoInitialUpdate)
+
+	ppc.wsInputNotify([]byte{MGPPSetDir, byte(sub.GetProxySubID()), 0, 0, 0})
+	ppc.wsInputNotify([]byte{MGPPAddChildSelected, byte(sub.GetProxySubID()), 0, 0, 0, 1, 0, 0, 0})
+
+	var first *propcore.Prop
+	select {
+	case event := <-got:
+		if event.event != propcore.EventAddChild || event.parent != root || event.child == nil {
+			t.Fatalf("selected child notification = %#v, want child added under root %p",
+				event, root)
+		}
+		first = event.child
+	default:
+		t.Fatal("selected child notification did not reach the subscriber")
+	}
+	if got := root.GetSelectedChild(); got != first {
+		t.Fatalf("selected child = %p, notification child = %p", got, first)
+	}
+
+	ppc.mu.Lock()
+	second := ppc.propProxyMake(2, sub, nil, nil)
+	ppc.mu.Unlock()
+
+	ppc.wsInputNotify([]byte{MGPPSelectChild, byte(sub.GetProxySubID()), 0, 0, 0, 2, 0, 0, 0})
+	select {
+	case event := <-got:
+		if event.event != propcore.EventSelectChild || event.parent != root || event.child != second {
+			t.Fatalf("selection notification = %#v, want second child %p under root %p",
+				event, second, root)
+		}
+	default:
+		t.Fatal("selection change did not reach the subscriber")
+	}
+	if got := root.GetSelectedChild(); got != second {
+		t.Fatalf("selected child after change = %p, want second child %p", got, second)
+	}
+}
+
+func takeProxyTestPayload(t *testing.T, ppc *ProxyConnection) []byte {
+	t.Helper()
+	ppc.mu.Lock()
+	wire := append([]byte(nil), ppc.outq.Bytes()...)
+	ppc.outq.HtsbufQueueSetup(0)
+	ppc.mu.Unlock()
+
+	if len(wire) < 2 || wire[0] != 0x82 || wire[1]&0x80 != 0 {
+		t.Fatalf("proxy wire frame header = %x, want unmasked binary frame", wire)
+	}
+	length := int(wire[1] & 0x7f)
+	headerLen := 2
+	if length == 126 {
+		if len(wire) < 4 {
+			t.Fatalf("short extended proxy frame: %x", wire)
+		}
+		length = int(binary.BigEndian.Uint16(wire[2:4]))
+		headerLen = 4
+	} else if length == 127 {
+		t.Fatalf("unexpected oversized proxy test frame: %x", wire)
+	}
+	if len(wire) != headerLen+length {
+		t.Fatalf("proxy frame length = %d, header says %d", len(wire), length)
+	}
+	return wire[headerLen:]
+}
 func TestProxyLoopbackConnectWiresInputAndStopsHandshakeTimer(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -307,14 +570,19 @@ func TestProxyLoopbackConnectWiresInputAndStopsHandshakeTimer(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(serverConn)
+	var request strings.Builder
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			t.Fatalf("read proxy upgrade request: %v", err)
 		}
+		request.WriteString(line)
 		if line == "\r\n" {
 			break
 		}
+	}
+	if !strings.HasPrefix(request.String(), "GET /api/stpp HTTP/1.1\r\n") {
+		t.Fatalf("proxy upgrade request = %q, want /api/stpp", request.String())
 	}
 
 	hello := make([]byte, 18)

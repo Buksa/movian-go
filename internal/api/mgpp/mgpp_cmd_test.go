@@ -479,23 +479,275 @@ func TestMgppHandleBinaryOpenURLRejectsTruncatedReferences(t *testing.T) {
 	pm := propcore.NewPropManager()
 	mgpp := NewMgpp(pm, nil)
 	for _, flags := range []byte{0x04, 0x08} {
-		data := make([]byte, 9)
-		binary.LittleEndian.PutUint32(data[4:8], uint32(event.EVENT_OPENURL))
-		data[8] = flags
+		data := appendTestPropRef(nil, 0)
+		data = append(data, byte(event.EVENT_OPENURL), flags, 1, 2, 3)
 		if err := mgppHandleBinaryEvent(mgpp, data); err == nil {
 			t.Errorf("open URL flags %#x accepted a truncated property reference", flags)
 		}
 	}
 }
 
-func TestMgppDecodeStringVectorBoundsLargeFrameWork(t *testing.T) {
-	data := make([]byte, 10<<20)
+func TestMgppBinarySetResolvesCNameVector(t *testing.T) {
 	pm := propcore.NewPropManager()
-	allocations := testing.AllocsPerRun(1, func() {
-		mgppDecodeStringVector(data, pm)
+	navigators := pm.CreateEx(pm.GetGlobal(), "navigators", nil, false, false)
+	current := pm.CreateEx(navigators, "current", nil, false, false)
+	username := pm.CreateEx(current, "username", nil, false, false)
+	mgpp := NewMgpp(pm, nil)
+
+	data := appendTestPropRef(nil, 0, "navigators", "current", "username")
+	data = append(data, MGPPSetString, 0)
+	data = append(data, "remote-user"...)
+	if err := mgppHandleBinarySet(mgpp, data); err != nil {
+		t.Fatalf("C-layout SET failed: %v", err)
+	}
+	if got := username.GetString(); got != "remote-user" {
+		t.Fatalf("SET username = %q, want remote-user", got)
+	}
+}
+
+func TestMgppBinarySetToggleInt(t *testing.T) {
+	pm := propcore.NewPropManager()
+	toggle := pm.CreateEx(pm.GetGlobal(), "toggle", nil, false, false)
+	mgpp := NewMgpp(pm, nil)
+
+	data := appendTestPropRef(nil, 0, "toggle")
+	data = append(data, MGPPToggleInt)
+	if err := mgppHandleBinarySet(mgpp, data); err != nil {
+		t.Fatalf("C-layout TOGGLE_INT failed: %v", err)
+	}
+	if got := toggle.GetInt(); got != 1 {
+		t.Fatalf("TOGGLE_INT changed value to %d, want 1", got)
+	}
+}
+
+func TestMgppBinarySelectSelectsResolvedProperty(t *testing.T) {
+	pm := propcore.NewPropManager()
+	navigators := pm.CreateEx(pm.GetGlobal(), "navigators", nil, false, false)
+	current := pm.CreateEx(navigators, "current", nil, false, false)
+	pages := pm.CreateEx(current, "pages", nil, false, false)
+	home := pm.CreateEx(pages, "home", nil, false, false)
+	mgpp := NewMgpp(pm, nil)
+
+	data := appendTestPropRef(nil, 0, "navigators", "current", "pages", "home")
+	if err := mgppHandleBinarySelect(mgpp, data); err != nil {
+		t.Fatalf("C-layout SELECT failed: %v", err)
+	}
+	if got := pages.GetSelectedChild(); got != home {
+		t.Fatalf("selected child = %p, want home %p", got, home)
+	}
+}
+
+func TestMgppBinaryEventDispatchesCActionVectorToNamedSink(t *testing.T) {
+	pm := propcore.NewPropManager()
+	navigators := pm.CreateEx(pm.GetGlobal(), "navigators", nil, false, false)
+	current := pm.CreateEx(navigators, "current", nil, false, false)
+	eventSink := pm.CreateEx(current, "eventSink", nil, false, false)
+	mgpp := NewMgpp(pm, nil)
+
+	var gotType event.EventType
+	var gotActions []event.ActionType
+	sub := eventSink.Subscribe(func(_ any, propEvent propcore.EventType, args ...any) {
+		if propEvent != propcore.EventExtEvent || len(args) == 0 {
+			return
+		}
+		got, ok := args[0].(*event.Event)
+		if !ok {
+			t.Errorf("event sink received %T, want *event.Event", args[0])
+			return
+		}
+		gotType = got.Type
+		gotActions = append([]event.ActionType(nil), got.Actions...)
+	}, nil, propcore.SubFlagInternal|propcore.SubNoInitialUpdate)
+	t.Cleanup(func() { pm.Unsubscribe(sub) })
+
+	data := appendTestPropRef(nil, 0, "navigators", "current", "eventSink")
+	data = append(data, byte(event.EVENT_ACTION_VECTOR), 4)
+	data = append(data, "Back"...)
+	if err := mgppHandleBinaryEvent(mgpp, data); err != nil {
+		t.Fatalf("C-layout EVENT failed: %v", err)
+	}
+	if gotType != event.EVENT_ACTION_VECTOR {
+		t.Fatalf("event type = %d, want action vector", gotType)
+	}
+	if len(gotActions) != 1 || gotActions[0] != event.ACTION_NAV_BACK {
+		t.Fatalf("action vector = %v, want [Back]", gotActions)
+	}
+}
+
+func TestMgppBinaryOpenURLResolvesCNameVector(t *testing.T) {
+	pm := propcore.NewPropManager()
+	navigators := pm.CreateEx(pm.GetGlobal(), "navigators", nil, false, false)
+	current := pm.CreateEx(navigators, "current", nil, false, false)
+	item := pm.CreateEx(current, "item", nil, false, false)
+	eventSink := pm.CreateEx(current, "eventSink", nil, false, false)
+	mgpp := NewMgpp(pm, nil)
+
+	var gotURL string
+	var gotItem any
+	sub := eventSink.Subscribe(func(_ any, propEvent propcore.EventType, args ...any) {
+		if propEvent != propcore.EventExtEvent || len(args) == 0 {
+			return
+		}
+		e, ok := args[0].(*event.Event)
+		if ok && e.Type == event.EVENT_OPENURL && e.OpenURL != nil {
+			gotURL = e.OpenURL.URL
+			gotItem = e.OpenURL.ItemModel
+		}
+	}, nil, propcore.SubFlagInternal|propcore.SubNoInitialUpdate)
+	t.Cleanup(func() { pm.Unsubscribe(sub) })
+
+	data := appendTestPropRef(nil, 0, "navigators", "current", "eventSink")
+	data = append(data, byte(event.EVENT_OPENURL), 0x05)
+	data = appendTestCString(data, "discovered:")
+	data = appendTestPropRef(data, 0, "navigators", "current", "item")
+	if err := mgppHandleBinaryEvent(mgpp, data); err != nil {
+		t.Fatalf("C-layout open URL EVENT failed: %v", err)
+	}
+	if gotURL != "discovered:" || gotItem != item {
+		t.Fatalf("open URL = (%q, %p), want (discovered:, %p)", gotURL, gotItem, item)
+	}
+}
+func TestMgppBinaryControlFramesRejectMalformedNameVectors(t *testing.T) {
+	mgpp := NewMgpp(propcore.NewPropManager(), nil)
+	for _, tc := range []struct {
+		name string
+		call func([]byte) error
+	}{
+		{name: "set", call: func(data []byte) error { return mgppHandleBinarySet(mgpp, data) }},
+		{name: "event", call: func(data []byte) error { return mgppHandleBinaryEvent(mgpp, data) }},
+		{name: "select", call: func(data []byte) error { return mgppHandleBinarySelect(mgpp, data) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, data := range [][]byte{
+				{0, 0, 0, 0},            // no name-vector terminator
+				{0, 0, 0, 0, 3, 'a'},    // truncated component
+				{0, 0, 0, 0, 1, 'a', 1}, // missing final terminator
+			} {
+				if err := tc.call(data); err == nil {
+					t.Errorf("malformed frame %x was accepted", data)
+				}
+			}
+		})
+	}
+}
+
+func FuzzMgppBinaryControlNameVectorFrames(f *testing.F) {
+	set := appendTestPropRef(nil, 0, "navigators", "current", "username")
+	set = append(set, MGPPSetString, 0)
+	set = append(set, "remote-user"...)
+	action := appendTestPropRef(nil, 0, "navigators", "current", "eventSink")
+	action = append(action, byte(event.EVENT_ACTION_VECTOR), 4)
+	action = append(action, "Back"...)
+	selectFrame := appendTestPropRef(nil, 0, "navigators", "current", "pages", "home")
+	capturedOpenURL, _ := hex.DecodeString("05000000000a6e6176696761746f72730763757272656e74096576656e7453696e6b000e050b646973636f76657265643a0200000000")
+	for _, seed := range [][]byte{set, action, selectFrame, capturedOpenURL} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64<<10 {
+			return
+		}
+		mgpp := NewMgpp(propcore.NewPropManager(), nil)
+		_ = mgppHandleBinarySet(mgpp, data)
+		_ = mgppHandleBinaryEvent(mgpp, data)
+		_ = mgppHandleBinarySelect(mgpp, data)
 	})
+}
+
+func appendTestPropRef(dst []byte, propRef uint32, components ...string) []byte {
+	var ref [4]byte
+	binary.LittleEndian.PutUint32(ref[:], propRef)
+	dst = append(dst, ref[:]...)
+	for _, component := range components {
+		dst = append(dst, byte(len(component)))
+		dst = append(dst, component...)
+	}
+	return append(dst, 0)
+}
+
+func appendTestCString(dst []byte, value string) []byte {
+	if len(value) < 0xff {
+		dst = append(dst, byte(len(value)))
+	} else {
+		dst = append(dst, 0xff)
+		var length [4]byte
+		binary.LittleEndian.PutUint32(length[:], uint32(len(value)))
+		dst = append(dst, length[:]...)
+	}
+	return append(dst, value...)
+}
+
+func TestMgppDecodeStringSupportsCShortAndExtendedLengths(t *testing.T) {
+	for _, value := range []string{"discovered:", strings.Repeat("x", 0xff)} {
+		encoded := appendTestCString(nil, value)
+		got, rest, err := mgppDecodeString(encoded)
+		if err != nil || got != value || len(rest) != 0 {
+			t.Fatalf("decode C string length %d = (%q, %x, %v)", len(value), got, rest, err)
+		}
+	}
+}
+
+func TestMgppDecodeRejectsOverflowingStringLengths(t *testing.T) {
+	// C strings use 0xff followed by a 32-bit length; action vectors use a
+	// one-byte length. Both encodings must reject payloads larger than the frame.
+	extended := []byte{0xff, 0xff, 0xff, 0xff, 0xff}
+	if got, rest, err := mgppDecodeString(extended); err == nil || got != "" || len(rest) != len(extended) {
+		t.Fatalf("malformed extended string decoded as %q, remaining %d bytes, error %v", got, len(rest), err)
+	}
+
+	em := event.NewEventManager(propcore.NewPropManager())
+	if got := mgppDecodeStringVector(extended, em); got != nil {
+		t.Fatalf("malformed 255-byte action vector decoded %d actions", len(got))
+	}
+	if got, err := decodeStringVector(extended); err != nil || len(got) != 0 {
+		t.Fatalf("malformed SUBSCRIBE string vector decoded %d names, error %v", len(got), err)
+	}
+	truncated := []byte{5, 'R'}
+	if got, rest, err := mgppDecodeString(truncated); err == nil || got != "" || len(rest) != len(truncated) {
+		t.Fatalf("truncated string decoded as %q, remaining %d bytes, error %v", got, len(rest), err)
+	}
+	if got := mgppDecodeStringVector(truncated, em); got != nil {
+		t.Fatalf("truncated C-layout action vector decoded %d actions", len(got))
+	}
+}
+
+func TestMgppDecodeStringVectorBoundsLargeFrameWork(t *testing.T) {
+	const stride = len("Right") + 1
+	data := make([]byte, 10<<20)
+	for i := 0; i+stride <= len(data); i += stride {
+		data[i] = byte(stride - 1)
+		copy(data[i+1:i+stride], "Right")
+	}
+	em := event.NewEventManager(propcore.NewPropManager())
+	var actions []event.ActionType
+	allocations := testing.AllocsPerRun(1, func() {
+		actions = mgppDecodeStringVector(data, em)
+	})
+	if len(actions) != mgppMaxSetPathComponents {
+		t.Fatalf("10 MiB action vector decoded %d actions, want limit %d", len(actions), mgppMaxSetPathComponents)
+	}
 	if max := float64(mgppMaxSetPathComponents*4 + 20); allocations > max {
 		t.Fatalf("10 MiB action vector used %.0f allocations, want at most %.0f", allocations, max)
+	}
+}
+
+func TestMgppDecodeStringVectorLimitsActionCount(t *testing.T) {
+	em := event.NewEventManager(propcore.NewPropManager())
+	encode := func(count int) []byte {
+		const stride = len("Right") + 1
+		data := make([]byte, count*stride+1)
+		for i := range count {
+			data[i*stride] = byte(stride - 1)
+			copy(data[i*stride+1:(i+1)*stride], "Right")
+		}
+		return data
+	}
+
+	if actions := mgppDecodeStringVector(encode(2), em); len(actions) != 2 {
+		t.Fatalf("normal C-layout action vector decoded %d actions, want 2", len(actions))
+	}
+	if actions := mgppDecodeStringVector(encode(mgppMaxSetPathComponents+1), em); len(actions) != mgppMaxSetPathComponents {
+		t.Fatalf("oversized C-layout action vector decoded %d actions, want limit %d", len(actions), mgppMaxSetPathComponents)
 	}
 }
 
@@ -537,25 +789,6 @@ func TestMgppSubscribeNameVectorBoundsLargeFrameAllocations(t *testing.T) {
 	}
 }
 
-func TestMgppDecodeStringVectorLimitsActionCount(t *testing.T) {
-	pm := propcore.NewPropManager()
-	encode := func(count int) []byte {
-		data := make([]byte, count*9)
-		for i := range count {
-			binary.LittleEndian.PutUint32(data[i*9:], 5)
-			copy(data[i*9+4:], "Right")
-		}
-		return data
-	}
-
-	if actions := mgppDecodeStringVector(encode(2), pm); len(actions) != 2 {
-		t.Fatalf("normal action vector decoded %d actions, want 2", len(actions))
-	}
-	if actions := mgppDecodeStringVector(encode(mgppMaxSetPathComponents+1), pm); len(actions) != mgppMaxSetPathComponents {
-		t.Fatalf("oversized action vector decoded %d actions, want limit %d", len(actions), mgppMaxSetPathComponents)
-	}
-}
-
 func TestMgppBinarySubscribeRejectsOverlongNameVector(t *testing.T) {
 	data := make([]byte, 10+2*(mgppMaxSetPathComponents+1)+1)
 	binary.LittleEndian.PutUint32(data[0:4], 1)
@@ -573,18 +806,12 @@ func TestMgppBinarySubscribeRejectsOverlongNameVector(t *testing.T) {
 	}
 }
 
-func TestMgppDecodeRejectsOverflowingStringLengths(t *testing.T) {
-	data := make([]byte, 4)
-	binary.LittleEndian.PutUint32(data, ^uint32(0))
-	if got, rest := mgppDecodeString(data); got != "" || len(rest) != 4 {
-		t.Fatalf("malformed string decoded as %q, remaining %d bytes", got, len(rest))
-	}
-	pm := propcore.NewPropManager()
-	if got := mgppDecodeStringVector(data, pm); len(got) != 0 {
-		t.Fatalf("malformed action vector decoded %d actions", len(got))
-	}
-	if got, err := decodeStringVector(data); err != nil || len(got) != 0 {
-		t.Fatalf("malformed SUBSCRIBE vector decoded %d names, err=%v", len(got), err)
+func TestMgppBinaryEventRejectsTruncatedOpenURLStrings(t *testing.T) {
+	mgpp := NewMgpp(propcore.NewPropManager(), nil)
+	data := appendTestPropRef(nil, 0)
+	data = append(data, byte(event.EVENT_OPENURL), 0x01, 9, 'x')
+	if err := mgppHandleBinaryEvent(mgpp, data); err == nil {
+		t.Fatal("truncated C-layout open URL string was accepted")
 	}
 }
 
