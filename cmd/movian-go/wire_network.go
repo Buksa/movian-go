@@ -350,6 +350,7 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 		// below).
 		if ctx.netIfMgr == nil {
 			ctx.netIfMgr = ifaddr.NewNetIfAddrManager(ctx.asyncIO)
+			ctx.netIfMgr.SetTraceSystem(traceSystem)
 		}
 		ctx.smbEngine = smbdisc.Start(context.Background(), smbdisc.Config{
 			Services:       ctx.serviceSystem,
@@ -560,6 +561,7 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 		if !ctx.gconf.DisableUPnP {
 			if ctx.netIfMgr == nil {
 				ctx.netIfMgr = ifaddr.NewNetIfAddrManager(ctx.asyncIO)
+				ctx.netIfMgr.SetTraceSystem(traceSystem)
 			}
 			upnpSys := upnp.NewSystem(httpPort, ctx.httpServer, ctx.serviceSystem,
 				settingsManager, ctx.propManager, ctx.backendSystem,
@@ -583,9 +585,10 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 	if ctx.mgppClient == nil {
 		if ctx.netIfMgr == nil {
 			ctx.netIfMgr = ifaddr.NewNetIfAddrManager(ctx.asyncIO)
+			ctx.netIfMgr.SetTraceSystem(traceSystem)
 		}
 		ctx.mgppClient = mgpp.NewMGPPClient(ctx.propManager, settingsManager,
-			ctx.serviceSystem, ctx.store, ctx.netIfMgr)
+			ctx.serviceSystem, ctx.store, ctx.netIfMgr, traceSystem)
 		ctx.mgppClient.SetHTTPServerPort(httpPort)
 		ctx.mgppClient.StartDiscovery()
 		ctx.mgppClient.CreateSettings(settingsManager)
