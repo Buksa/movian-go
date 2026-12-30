@@ -400,6 +400,118 @@ func TestProxyControlFramesRoundTripThroughMgpp(t *testing.T) {
 	}
 }
 
+func TestPropWindowRemoteProxyLifecycle(t *testing.T) {
+	pm := propcore.NewPropManager()
+	oldPM := proxyDeps.pm
+	proxyDeps.pm = pm
+	t.Cleanup(func() { proxyDeps.pm = oldPM })
+
+	ppc := &ProxyConnection{
+		refCount:   1,
+		aio:        proxyTestAsyncIO(),
+		subTrees:   make(map[*propcore.Subscription]map[uint32]*propcore.Prop),
+		subTargets: make(map[*propcore.Subscription]*propcore.Prop),
+		meta:       make(map[*propcore.Prop]*proxyMeta),
+	}
+	ppc.outq.HtsbufQueueSetup(0)
+	ppc.imageCond = sync.NewCond(&ppc.mu)
+	root := pm.CreateRoot("remote")
+	root.SetProxyID(1)
+	root.SetPropType(propcore.PropTypeProxy)
+	root.SetProxyConnection(ppc)
+	ppc.root = root
+	ppc.meta[root] = &proxyMeta{}
+	nodes := ppc.ProxyGetByName(root, []string{"nodes"}, false)
+
+	dst := pm.CreateRoot("window")
+	pw := pm.PropWindowCreate(dst, nodes, 1, 3, 0)
+	if len(ppc.subs) != 1 {
+		t.Fatalf("proxy subscriptions = %d, want 1", len(ppc.subs))
+	}
+	sub := ppc.subs[0]
+	add := func(ids ...uint32) {
+		data := make([]byte, 5+4*len(ids))
+		data[0] = MGPPAddChilds
+		wr32LE(data[1:5], sub.GetProxySubID())
+		for i, id := range ids {
+			wr32LE(data[5+4*i:], id)
+		}
+		ppc.wsInputNotify(data)
+	}
+	addBefore := func(before uint32, ids ...uint32) {
+		data := make([]byte, 9+4*len(ids))
+		data[0] = MGPPAddChildsBefore
+		wr32LE(data[1:5], sub.GetProxySubID())
+		wr32LE(data[5:9], before)
+		for i, id := range ids {
+			wr32LE(data[9+4*i:], id)
+		}
+		ppc.wsInputNotify(data)
+	}
+	del := func(id uint32) {
+		data := make([]byte, 9)
+		data[0] = MGPPDelChild
+		wr32LE(data[1:5], sub.GetProxySubID())
+		wr32LE(data[5:], id)
+		ppc.wsInputNotify(data)
+	}
+	windowIDs := func() []uint32 {
+		children := dst.GetChildren()
+		ids := make([]uint32, len(children))
+		for i, child := range children {
+			origin := child.GetOriginator()
+			if origin != nil {
+				ids[i] = origin.GetProxyID()
+			}
+		}
+		return ids
+	}
+
+	add(10, 11, 12, 13, 14)
+	if got := windowIDs(); len(got) != 3 || got[0] != 11 || got[1] != 12 || got[2] != 13 {
+		t.Fatalf("window IDs = %v, want [11 12 13]", got)
+	}
+	if ppc.findPropOnSubLocked(sub, 11) == nil {
+		t.Fatal("before child 11 is missing from the proxy subscription")
+	}
+	addBefore(11, 30)
+	if got := windowIDs(); len(got) != 3 || got[0] != 30 || got[1] != 11 || got[2] != 12 {
+		t.Fatalf("window IDs after add-before = %v, want [30 11 12]", got)
+	}
+	del(12)
+	if got := windowIDs(); len(got) != 2 || got[0] != 30 || got[1] != 11 {
+		t.Fatalf("window IDs after in-window delete = %v, want [30 11]", got)
+	}
+	del(10)
+	if got := windowIDs(); len(got) != 2 || got[0] != 30 || got[1] != 11 {
+		t.Fatalf("window IDs after before-window delete = %v, want [30 11]", got)
+	}
+
+	ppc.wsInputNotify([]byte{MGPPSetVoid, byte(sub.GetProxySubID()), 0, 0, 0})
+	if got := dst.GetChildren(); len(got) != 0 {
+		t.Fatalf("window after clear has %d children, want 0", len(got))
+	}
+	add(20, 21, 22)
+	if got := windowIDs(); len(got) != 2 || got[0] != 21 || got[1] != 22 {
+		t.Fatalf("window after clear/re-add = %v, want [21 22]", got)
+	}
+
+	ppc.disconnect(false)
+	if got := windowIDs(); len(got) != 2 || got[0] != 21 || got[1] != 22 {
+		t.Fatalf("window after disconnect = %v, want [21 22]", got)
+	}
+	pw.Destroy()
+	if nodes.IsDestroyed() || root.IsDestroyed() {
+		t.Fatal("destroying window destroyed a proxy source owned by the remote tree")
+	}
+	if got := dst.GetChildren(); len(got) != 0 {
+		t.Fatalf("window after destroy has %d children, want 0", len(got))
+	}
+	pm.Destroy0(dst)
+	pm.Destroy0(nodes)
+	pm.Destroy0(root)
+}
+
 func TestProxyAddChildSelectedUsesSubscribedRootWithoutValueProp(t *testing.T) {
 	pm := propcore.NewPropManager()
 	oldPM := proxyDeps.pm
