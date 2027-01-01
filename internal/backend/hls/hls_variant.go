@@ -339,13 +339,17 @@ func hlsBadVariant(hv *hlsVariant, err hlsError) {
 	now := arch.GetTS()
 
 	h.LastError = err
-	if hd == &h.Audio && hv.CorruptionsLast == 0 && hv.CurrentSeg != nil {
-		hv.AudioFailureSeq = hv.CurrentSeg.Seq
+	if hd == &h.Audio && hv.CurrentSeg != nil {
+		seq := hv.CurrentSeg.Seq
 		if err == hlsErrorVariantNotFound || err == hlsErrorVariantEmpty {
 			// A playlist reload failed after the current segment completed.
-			hv.AudioFailureSeq++
+			seq++
 		}
-		hv.AudioFailureHasSeq = true
+		// Keep the furthest failure of a run, so a segment before it cannot end the run.
+		if hv.CorruptionsLast == 0 || !hv.AudioFailureHasSeq || seq > hv.AudioFailureSeq {
+			hv.AudioFailureSeq = seq
+			hv.AudioFailureHasSeq = true
+		}
 	}
 
 	hlsTrace(h, "Unable to demux variant %s -- %s",

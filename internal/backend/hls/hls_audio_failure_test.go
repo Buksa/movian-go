@@ -271,6 +271,32 @@ func TestFailedAudioOnlyStillReturnsError(t *testing.T) {
 	}
 }
 
+func TestLaterAudioSegmentEndsFailureRun(t *testing.T) {
+	h := &hls{}
+	h.Audio.HLS = h
+	hv := &hlsVariant{Demuxer: &h.Audio}
+	segment := func(seq int) *hlsSegment { return &hlsSegment{Variant: hv, Seq: seq} }
+	fail := func(seq int) {
+		hv.CurrentSeg = segment(seq)
+		hlsBadVariant(hv, hlsErrorSegmentBroken)
+	}
+	complete := func(seq, want int) {
+		t.Helper()
+		hlsSegmentComplete(segment(seq))
+		if hv.CorruptionsLast != want {
+			t.Fatalf("after segment %d: failures=%d, want %d", seq, hv.CorruptionsLast, want)
+		}
+	}
+
+	fail(3)
+	complete(2, 1) // a replayed segment
+	complete(5, 0) // the retry skipped past the failed one
+	fail(3)
+	fail(5)
+	complete(4, 2) // still before the furthest failure
+	complete(5, 0)
+}
+
 func TestThreeTransientAudioFailuresDoNotAccumulate(t *testing.T) {
 	r := newAudioFailureRig(t, func(p string, n int) bool { return n == 1 && (p == "/a1.ts" || p == "/a2.ts" || p == "/a3.ts") })
 	for i := 0; i < 10000; i++ {
