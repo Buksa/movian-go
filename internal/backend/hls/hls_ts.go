@@ -1027,6 +1027,7 @@ func hlsTsDemuxerRead(hd *hlsDemuxer) mbRef {
 
 			attempts := 0
 			for {
+				hv.CurrentSeg = hs
 				err := hlsSegmentOpen(hs)
 
 				if misc.CancellableIsCancelled(hd.Cancellable) != 0 {
@@ -1170,7 +1171,7 @@ func hlsTsDemuxerRead(hd *hlsDemuxer) mbRef {
 				return mrefEOF
 			}
 			if r == 0 {
-				hlsSegmentClose(hs)
+				hlsSegmentComplete(hs)
 				continue
 			}
 			hd.DownloadCounter += int64(r)
@@ -1189,7 +1190,7 @@ func hlsTsDemuxerRead(hd *hlsDemuxer) mbRef {
 				return mrefEOF
 			}
 			if r == 0 {
-				hlsSegmentClose(hs)
+				hlsSegmentComplete(hs)
 				continue
 			}
 			td.BufBytes += r
@@ -1208,7 +1209,7 @@ func hlsTsDemuxerRead(hd *hlsDemuxer) mbRef {
 			}
 			switch r := tdFmp4ReadPacket(td, hs); {
 			case r == 1:
-				hlsSegmentClose(hs)
+				hlsSegmentComplete(hs)
 				continue
 			case r != 0:
 				hlsBadVariant(hv, hlsError(r))

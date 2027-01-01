@@ -116,6 +116,18 @@ func hlsSegmentOpen(hs *hlsSegment) hlsError {
 	return hlsErrorOK
 }
 
+// Go extension: a complete audio segment ends a run of failures for that segment.
+func hlsSegmentComplete(hs *hlsSegment) {
+	hv := hs.Variant
+	hd := hv.Demuxer
+	if hd == &hd.HLS.Audio && hv.CorruptionsLast != 0 &&
+		(!hv.AudioFailureHasSeq || hv.AudioFailureSeq == hs.Seq) {
+		hv.CorruptionsLast = 0
+		hv.AudioFailureHasSeq = false
+	}
+	hlsSegmentClose(hs)
+}
+
 func hlsSegmentClose(hs *hlsSegment) {
 	if hs.FH == nil {
 		return
