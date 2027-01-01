@@ -5,6 +5,10 @@ import mediacore "github.com/czz/movian-go/internal/media/core"
 // Five seconds preserves long VFR gaps while bounding discontinuity and fallback waits.
 const glwVideoMaxPTSDelta = int64(5000000)
 
+// A frame further ahead of audio than this is not waited for: a video gap can
+// last an HLS segment or so, while a corrupt timestamp would freeze the picture.
+const glwVideoMaxAudioLead = int64(30000000)
+
 type glwVideoPacer struct {
 	valid      bool
 	pts        int64
@@ -52,6 +56,33 @@ func glwVideoNoAudioDeadline(p glwVideoPacer, pts, duration int64,
 	return deadline, now, false
 }
 
+// glwVideoAndroidDeadline follows audio when the clocks agree and bounds
+// catch-up to twice the frame rate when video is late.
+// Go extension: C does not pace the Android no-audio or catch-up paths.
+func glwVideoAndroidDeadline(p glwVideoPacer, pts, duration int64,
+	epoch int, audioClock, audioEpoch, now int64) (deadline, anchor int64, wait, pacing bool) {
+	if int64(epoch) == audioEpoch && pts != mediacore.PTSUnset &&
+		pts-audioClock <= glwVideoMaxAudioLead {
+		if pts >= audioClock-100000 {
+			if pts > audioClock {
+				return now + pts - audioClock, 0, true, false
+			}
+			return now, 0, false, false
+		}
+		if p.valid && p.epoch == epoch && p.pts != mediacore.PTSUnset {
+			step := pts - p.pts
+			if step > 0 && step <= glwVideoMaxPTSDelta {
+				pts = p.pts + step/2
+			}
+		}
+		if duration > 1 {
+			duration /= 2
+		}
+	}
+	deadline, anchor, wait = glwVideoNoAudioDeadline(p, pts, duration, epoch, now)
+	return deadline, anchor, wait, true
+}
+
 func (p *glwVideoPacer) markReleased(pts int64, epoch int, anchorAt int64) {
 	*p = glwVideoPacer{
 		valid:      true,
@@ -59,4 +90,17 @@ func (p *glwVideoPacer) markReleased(pts int64, epoch int, anchorAt int64) {
 		epoch:      epoch,
 		releasedAt: anchorAt,
 	}
+}
+
+// glwVideoFlushPending reports a queued flush or exit: the video decoder thread
+// cannot take it while it waits for a frame to become due.
+func glwVideoFlushPending(mp *mediacore.MediaPipe) bool {
+	mp.Mutex.Lock()
+	defer mp.Mutex.Unlock()
+	for _, mb := range mp.Video.CtrlQueue {
+		if mb.DataType == int(mediacore.MBCtrlFlush) || mb.DataType == int(mediacore.MBCtrlExit) {
+			return true
+		}
+	}
+	return false
 }
