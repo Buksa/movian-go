@@ -322,6 +322,34 @@ func TestThreeTransientAudioFailuresDoNotAccumulate(t *testing.T) {
 	t.Fatal("audio did not reach EOF")
 }
 
+// After a seek back, a segment before the old failure must be able to end a run.
+func TestSeekEndsAudioFailureRun(t *testing.T) {
+	r := newAudioFailureRig(t, func(p string, n int) bool { return n == 1 && (p == "/a0.ts" || p == "/a1.ts" || p == "/a3.ts") })
+	hits := func(p string) int {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.hits[p]
+	}
+	hlsSeek(r.h, 13000000)
+	for i := 0; i < 10000 && hits("/a3.ts") == 0; i++ {
+		r.next(t)
+	}
+	hlsSeek(r.h, 0)
+	for i := 0; i < 10000; i++ {
+		b := r.next(t)
+		if r.h.Audio.NoFunctionalStreams {
+			t.Fatal("failures before and after the seek muted the track")
+		}
+		if b.code == codeEOF {
+			if hits("/a0.ts") < 2 || hits("/a1.ts") < 2 {
+				t.Fatalf("no failure after the seek: %v", r.hits)
+			}
+			return
+		}
+	}
+	t.Fatal("audio did not reach EOF")
+}
+
 func TestAudioPendingSelectionConcurrentWithDemuxer(t *testing.T) {
 	mp := &mc.MediaPipe{Audio: &mc.MediaQueue{}}
 	h := &hls{MP: mp}

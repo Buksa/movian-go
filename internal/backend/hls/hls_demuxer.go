@@ -701,6 +701,10 @@ func hlsSeek(h *hls, ts int64) {
 
 	hlsDemuxerSeek(mp, &h.Primary, ts)
 	hlsDemuxerSeek(mp, &h.Audio, ts)
+	// Go extension: a new position starts the audio track's failure run afresh.
+	if hv := h.Audio.Current; hv != nil {
+		hv.CorruptionsLast, hv.AudioFailureHasSeq = 0, false
+	}
 	clearHDSOffset(h)
 	clearTSOffsets(&h.Primary)
 	clearTSOffsets(&h.Audio)
