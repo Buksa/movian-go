@@ -208,3 +208,52 @@ func TestAndroidSurfaceWaitEndsOnStop(t *testing.T) {
 		t.Fatal("the wait did not end")
 	}
 }
+
+// A renderer that is late is asked for again. One that never comes is given up
+// for software, and is then not asked for at every buffer or frame.
+func TestAndroidRendererNotMade(t *testing.T) {
+	gv := &GlwVideo{}
+	asked, late := 0, 1
+	gve := &glwVideoEngine{gveReset: func(*GlwVideo) {}}
+	gve.gveStart = func(gv *GlwVideo) int {
+		return glwAndroidRendererStart(gv, func() *androidVideo {
+			if asked++; asked <= late {
+				return nil
+			}
+			return &androidVideo{}
+		})
+	}
+	codec := func() (*androidVideo, int) {
+		gv.gvSurfaceMutex.Lock()
+		defer gv.gvSurfaceMutex.Unlock()
+		return glwAndroidCodecRenderer(gv, gve)
+	}
+
+	if av, r := codec(); av != nil || r != mediacore.SurfaceWaitCancelled {
+		t.Fatalf("late renderer: %v, %d, want another try", av, r)
+	}
+	if av, _ := codec(); av == nil || gv.gvRendererFailures != 0 {
+		t.Fatalf("second try: renderer %v, failures %d", av, gv.gvRendererFailures)
+	}
+
+	configure(gv, nil)
+	gv.gvAux, asked, late = nil, 0, 100
+	for i := 1; i < glwRendererTries; i++ {
+		if _, r := codec(); r != mediacore.SurfaceWaitCancelled {
+			t.Fatalf("try %d: answer %d", i, r)
+		}
+	}
+	for range 3 {
+		if _, r := codec(); r != 0 {
+			t.Fatalf("renderer that never comes: answer %d, want 0", r)
+		}
+	}
+	if asked != glwRendererTries {
+		t.Fatalf("asked %d times, want %d", asked, glwRendererTries)
+	}
+	gv.gvRendererRetryAt = 0 // the pause is over
+	codec()
+	if asked != glwRendererTries+1 {
+		t.Fatalf("asked %d times after the pause, want one more", asked)
+	}
+}

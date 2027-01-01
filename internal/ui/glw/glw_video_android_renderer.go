@@ -33,6 +33,45 @@ type androidVideo struct {
 	noSurfaceSince int64 // first unanswered request for the Surface
 }
 
+// Asking the Java side for a renderer can block for 3 s. After this many
+// failures in a row it is left alone for a while.
+const (
+	glwRendererTries = 3
+	glwRendererPause = 10000000 // µs
+)
+
+// glwAndroidRendererStart gives gv the renderer that create makes.
+func glwAndroidRendererStart(gv *GlwVideo, create func() *androidVideo) int {
+	if gv.gvRendererFailures < glwRendererTries || arch.GetAvtime() >= gv.gvRendererRetryAt {
+		if av := create(); av != nil {
+			gv.gvRendererFailures = 0
+			gv.gvAux = unsafe.Pointer(av)
+			return 0
+		}
+		gv.gvRendererFailures++
+		gv.gvRendererRetryAt = arch.GetAvtime() + glwRendererPause
+	}
+	gv.gvEngine = nil // start again next time
+	return -1
+}
+
+// glwAndroidCodecRenderer configures the surface engine for a codec change.
+// Without a renderer it returns the answer to give: a late one is worth another
+// try, but one that keeps failing leaves the video to software. Caller holds
+// gvSurfaceMutex.
+func glwAndroidCodecRenderer(gv *GlwVideo, gve *glwVideoEngine) (*androidVideo, int) {
+	if glwVideoConfigure(gv, gve) != 0 {
+		return nil, 0
+	}
+	if av := (*androidVideo)(gv.gvAux); av != nil {
+		return av, 0
+	}
+	if gv.gvRendererFailures < glwRendererTries {
+		return nil, mediacore.SurfaceWaitCancelled
+	}
+	return nil, 0
+}
+
 // glwAndroidVideoRetire detaches the renderer from gv and destroys it
 // once no frame job uses it. Caller holds gvSurfaceMutex.
 func glwAndroidVideoRetire(gv *GlwVideo, destroy func(av *androidVideo)) {

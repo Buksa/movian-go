@@ -170,6 +170,10 @@ type GlwVideo struct {
 
 	gvAux unsafe.Pointer // C: gv_aux
 
+	// Go extension (android): renderers not made in a row, and when to ask again.
+	gvRendererFailures int
+	gvRendererRetryAt  int64
+
 	// Settings subscriptions (ENABLE_MEDIA_SETTINGS — always on here)
 	gvVoScalingSub       *propcore.Subscription // C: gv_vo_scaling_sub
 	gvVoDisplaceYSub     *propcore.Subscription // C: gv_vo_displace_y_sub

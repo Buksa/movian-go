@@ -270,21 +270,19 @@ func androidStart(gv *GlwVideo) int {
 		return -1
 	}
 
-	var a C.ml_vw_create_args
-	a.vrp = C.jobject(agr.vrp)
-	C.ml_jd_create(&a)
-	if a.vr == 0 {
-		// The UI thread did not make one in time; ask again next time.
-		gv.gvEngine = nil
-		return -1
-	}
-
-	av := &androidVideo{pts: mediacore.PTSUnset}
-	gv.gvAux = unsafe.Pointer(av)
-
-	av.videoRenderer = unsafe.Pointer(a.vr)
-	av.videoRendererClass = unsafe.Pointer(a.cls)
-	return 0
+	return glwAndroidRendererStart(gv, func() *androidVideo {
+		var a C.ml_vw_create_args
+		a.vrp = C.jobject(agr.vrp)
+		C.ml_jd_create(&a)
+		if a.vr == 0 {
+			return nil // the UI thread did not make one in time
+		}
+		return &androidVideo{
+			pts:                mediacore.PTSUnset,
+			videoRenderer:      unsafe.Pointer(a.vr),
+			videoRendererClass: unsafe.Pointer(a.cls),
+		}
+	})
 }
 
 // androidNewframe — C: android_newframe (glw_video_android.c:71-76).
@@ -380,7 +378,7 @@ var glwAndroidVideoYuvp = glwVideoEngine{
 // (glw_video_android.c:285-317): polls getSurfaceUnlocked until the
 // Java side hands back a Surface, returns it as int (C truncates the
 // jobject to int — canonical behaviour kept via unsafe.Pointer).
-// 0 is a failure, mediacore.SurfaceWaitCancelled a wait given up.
+// 0 is a failure, mediacore.SurfaceWaitCancelled a wait to repeat.
 func surfaceSetCodec(mc *mediacore.MediaCodec, gv *GlwVideo,
 	fi *mediacore.FrameInfo, gve *glwVideoEngine) int {
 	if gv.w.glwFlags&glwDestroying != 0 {
@@ -389,12 +387,9 @@ func surfaceSetCodec(mc *mediacore.MediaCodec, gv *GlwVideo,
 	if C.ml_jd_start(unsafe.Pointer(arch.JVM)) != 0 {
 		return 0
 	}
-	if glwVideoConfigure(gv, gve) != 0 {
-		return 0
-	}
-	av := (*androidVideo)(gv.gvAux)
+	av, answer := glwAndroidCodecRenderer(gv, gve)
 	if av == nil {
-		return 0
+		return answer
 	}
 
 	surface := glwAndroidSurfaceWait(gv, av, mc, func() uintptr {
