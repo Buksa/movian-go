@@ -240,6 +240,7 @@ type androidVideo struct {
 
 	pts          int64 // C: av_pts
 	noAudioPacer glwVideoPacer
+	nextPTSValid bool
 
 	displayRect glwRect // C: av_display_rect
 }
@@ -363,39 +364,28 @@ func androidYuvpDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 		mp.ClockMutex.Unlock()
 
 		pts = fi.PTS
-		d := pts - aclock
-		delta := int64(0)
-
-		if pts == mediacore.PTSUnset || d < -5000000 || d > 5000000 {
-			pts = gv.gvNextpts
-		}
-		if aEpoch == int64(fi.Epoch) {
+		deadline, _, wait, pacing := glwVideoAndroidDeadline(
+			av.noAudioPacer, pts, fi.Duration, fi.Epoch, aclock, aEpoch, now)
+		if !pacing {
 			av.noAudioPacer = glwVideoPacer{}
-			if pts != mediacore.PTSUnset && (pts-delta) >= aclock {
-				waittime := (pts - delta) - aclock
-				if waittime > 100000 {
-					waittime = 100000
-				}
-				gv.gvSurfaceMutex.Unlock()
-				time.Sleep(time.Duration(waittime) * time.Microsecond)
-				gv.gvSurfaceMutex.Lock()
-				continue
-			}
-		} else {
-			deadline, _, wait := glwVideoNoAudioDeadline(
-				av.noAudioPacer, fi.PTS, fi.Duration, fi.Epoch, now)
-			if wait {
-				waittime := deadline - now
-				if waittime > 100000 {
-					waittime = 100000
-				}
-				gv.gvSurfaceMutex.Unlock()
-				time.Sleep(time.Duration(waittime) * time.Microsecond)
-				gv.gvSurfaceMutex.Lock()
-				continue
-			}
-			noAudioPacing = true
 		}
+		if wait {
+			waittime := deadline - now
+			if waittime > 100000 {
+				waittime = 100000
+			}
+			gv.gvSurfaceMutex.Unlock()
+			abort := glwVideoFlushPending(mp)
+			if !abort {
+				time.Sleep(time.Duration(waittime) * time.Microsecond)
+			}
+			gv.gvSurfaceMutex.Lock()
+			if abort {
+				return -1
+			}
+			continue
+		}
+		noAudioPacing = pacing
 		break
 	}
 
@@ -428,8 +418,8 @@ func androidYuvpDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 	C.ml_jd_post_frame(&a, y, u, v, ys, us, vs)
 	gv.gvSurfaceMutex.Lock()
 	if noAudioPacing {
-		_, anchorAt, _ := glwVideoNoAudioDeadline(
-			av.noAudioPacer, fi.PTS, fi.Duration, fi.Epoch, arch.GetAvtime())
+		_, anchorAt, _, _ := glwVideoAndroidDeadline(
+			av.noAudioPacer, fi.PTS, fi.Duration, fi.Epoch, aclock, aEpoch, arch.GetAvtime())
 		av.noAudioPacer.markReleased(fi.PTS, fi.Epoch, anchorAt)
 	}
 	return 0
@@ -497,44 +487,38 @@ func surfaceDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 		mp.ClockMutex.Unlock()
 
 		pts := fi.PTS
-		delta := int64(0)
-		d := pts - aclock
-		if (pts == mediacore.PTSUnset || d < -5000000 || d > 5000000) &&
-			gv.gvNextpts != mediacore.PTSUnset {
+		if pts == mediacore.PTSUnset && av.nextPTSValid && gv.gvNextptsEpoch == fi.Epoch {
 			pts = gv.gvNextpts
 		}
-		if aEpoch == int64(fi.Epoch) {
+		deadline, anchorAt, wait, pacing := glwVideoAndroidDeadline(
+			av.noAudioPacer, pts, fi.Duration, fi.Epoch, aclock, aEpoch, now)
+		if !pacing {
 			av.noAudioPacer = glwVideoPacer{}
-			if pts != mediacore.PTSUnset && (pts-delta) >= aclock {
-				waittime := (pts - delta) - aclock
-				if waittime > 100000 {
-					waittime = 100000
-				}
-				gv.gvSurfaceMutex.Unlock()
-				time.Sleep(time.Duration(waittime) * time.Microsecond)
-				gv.gvSurfaceMutex.Lock()
-				continue
+		}
+		if wait {
+			waittime := deadline - now
+			if waittime > 100000 {
+				waittime = 100000
 			}
-		} else {
-			// C's Android SURF/YUVP paths lack this no-audio fallback; Go intentionally paces them.
-			deadline, anchorAt, wait := glwVideoNoAudioDeadline(
-				av.noAudioPacer, fi.PTS, fi.Duration, fi.Epoch, now)
-			if wait {
-				waittime := deadline - now
-				if waittime > 100000 {
-					waittime = 100000
-				}
-				gv.gvSurfaceMutex.Unlock()
+			gv.gvSurfaceMutex.Unlock()
+			abort := glwVideoFlushPending(mp)
+			if !abort {
 				time.Sleep(time.Duration(waittime) * time.Microsecond)
-				gv.gvSurfaceMutex.Lock()
-				continue
 			}
+			gv.gvSurfaceMutex.Lock()
+			if abort {
+				return -1
+			}
+			continue
+		}
+		if pacing {
 			av.noAudioPacer.markReleased(fi.PTS, fi.Epoch, anchorAt)
 		}
 
 		if pts != mediacore.PTSUnset && fi.Duration > 0 {
 			gv.gvNextpts = pts + fi.Duration
 			gv.gvNextptsEpoch = fi.Epoch
+			av.nextPTSValid = true
 		}
 		av.pts = pts
 		return 0
