@@ -45,6 +45,30 @@ func TestSLESMarkedClockAfterUnderrun(t *testing.T) {
 	}
 }
 
+// Without a player, early wakeups must not use up sound faster than it plays.
+func TestSlesPacerHoldsThePace(t *testing.T) {
+	const tile = int64(21333) // 1024 samples at 48 kHz
+	var p slesPacer
+	used := 0
+	for now := int64(5000000); now < 6000000; now += 1000 { // woken by enqueues
+		due, sleep := p.take(now, tile)
+		if due {
+			used++
+		}
+		if sleep < 1 || sleep > 22 {
+			t.Fatalf("sleep %d ms at %d", sleep, now)
+		}
+	}
+	if used != 47 { // the first at once, then one every 21.333 ms
+		t.Fatalf("%d tiles used in 1 s, want 47", used)
+	}
+	first, _ := p.take(9000000, tile) // after a pause
+	second, _ := p.take(9001000, tile)
+	if !first || second {
+		t.Fatalf("after a gap: first=%v second=%v, want one tile, no burst", first, second)
+	}
+}
+
 // A player that comes back after an outage resumes the clock. The outage was
 // not a pause: the sound was used up and the picture went on.
 func TestSlesClockAfterOutage(t *testing.T) {

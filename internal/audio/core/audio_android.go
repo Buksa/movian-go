@@ -253,7 +253,8 @@ type decoderT struct {
 	underruns int  // Go-only: diagnostic counter for the silence path
 	cbPrioSet bool // Go-only: callback thread already niced
 
-	marks slesMarks
+	marks   slesMarks
+	discard slesPacer // sound used up while there is no player
 
 	audioPause
 
@@ -549,12 +550,17 @@ func androidAudioDeliver(ad *AudioDecoder, samples int, pts int64, epoch int) in
 		if d.player == noPlayer {
 			// No output: use up the sound at its own pace, so that
 			// the picture goes on until a retry succeeds.
-			ad.AVR.Read(nil, ad.TileSize)
-			if mp != nil && pts != mediacore.PTSUnset {
-				slesDiscardClock(mp, pts, int64(ad.Delay), epoch, arch.GetAvtime())
-				ad.PTS = mediacore.PTSUnset // this sound is gone
+			now := arch.GetAvtime()
+			due, sleep := d.discard.take(now,
+				int64(ad.TileSize)*1000000/int64(ad.OutSampleRate))
+			if due {
+				ad.AVR.Read(nil, ad.TileSize)
+				if mp != nil && pts != mediacore.PTSUnset {
+					slesDiscardClock(mp, pts, int64(ad.Delay), epoch, now)
+					ad.PTS = mediacore.PTSUnset // this sound is gone
+				}
 			}
-			return max(d.sleeptime, 1)
+			return sleep
 		}
 	}
 

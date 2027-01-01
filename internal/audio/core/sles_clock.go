@@ -51,6 +51,23 @@ func slesDelay(sent, positionMs int64, rate, tileSize int) int64 {
 	return samples * 1000000 / int64(rate)
 }
 
+// slesPacer holds the pace of sound used up without a player. The decode thread
+// also wakes on every enqueue, so sleeping alone does not hold it.
+type slesPacer struct{ next int64 } // avtime from which the next tile may go
+
+// take reports whether a tile lasting tile µs may be used up now, and for how
+// many ms to sleep. After a gap it starts afresh instead of catching up.
+func (p *slesPacer) take(now, tile int64) (due bool, sleep int) {
+	if now >= p.next {
+		if now-p.next >= tile {
+			p.next = now
+		}
+		p.next += tile
+		due = true
+	}
+	return due, max(int((p.next-now+999)/1000), 1)
+}
+
 // slesDiscardClock keeps the clock on sound that is used up without a player.
 // The picture follows it, and the player that comes back does not count the
 // outage as a pause: resume starts from the newest anchor.
