@@ -233,18 +233,6 @@ import (
 	decoder "github.com/czz/movian-go/internal/video/decoder"
 )
 
-// androidVideo — C: android_video_t (glw_video_android.c:34-42).
-type androidVideo struct {
-	videoRenderer      unsafe.Pointer // C: av_VideoRenderer (jobject)
-	videoRendererClass unsafe.Pointer // C: av_VideoRendererClass (jclass)
-
-	pts          int64 // C: av_pts
-	noAudioPacer glwVideoPacer
-	nextPTSValid bool
-
-	displayRect glwRect // C: av_display_rect
-}
-
 // vwEnv — C: (*JVM)->GetEnv(JVM, &env, JNI_VERSION_1_6).
 func vwEnv() *C.JNIEnv { return (*C.JNIEnv)(unsafe.Pointer(arch.JNIEnv())) }
 
@@ -282,21 +270,27 @@ func androidStart(gv *GlwVideo) int {
 		return -1
 	}
 
-	var a C.ml_vw_create_args
-	a.vrp = C.jobject(agr.vrp)
-	C.ml_jd_create(&a)
-
-	av := &androidVideo{pts: mediacore.PTSUnset}
-	gv.gvAux = unsafe.Pointer(av)
-
-	av.videoRenderer = unsafe.Pointer(a.vr)
-	av.videoRendererClass = unsafe.Pointer(a.cls)
-	return 0
+	return glwAndroidRendererStart(gv, func() *androidVideo {
+		var a C.ml_vw_create_args
+		a.vrp = C.jobject(agr.vrp)
+		C.ml_jd_create(&a)
+		if a.vr == 0 {
+			return nil // the UI thread did not make one in time
+		}
+		return &androidVideo{
+			pts:                mediacore.PTSUnset,
+			videoRenderer:      unsafe.Pointer(a.vr),
+			videoRendererClass: unsafe.Pointer(a.cls),
+		}
+	})
 }
 
 // androidNewframe — C: android_newframe (glw_video_android.c:71-76).
 func androidNewframe(gv *GlwVideo, vd *decoder.VideoDecoder, flags int) int64 {
 	av := (*androidVideo)(gv.gvAux)
+	if av == nil {
+		return mediacore.PTSUnset
+	}
 	return av.pts
 }
 
@@ -304,6 +298,9 @@ func androidNewframe(gv *GlwVideo, vd *decoder.VideoDecoder, flags int) int64 {
 // pushes the video rect to the Java VideoRenderer when it moves.
 func androidRender(gv *GlwVideo, rc *glwRctx) {
 	av := (*androidVideo)(gv.gvAux)
+	if av == nil {
+		return
+	}
 
 	if gv.gvDarNum != 0 && gv.gvDarDen != 0 {
 		glwStencilQuad(gv.w.glwRoot, rc)
@@ -326,103 +323,44 @@ func androidRender(gv *GlwVideo, rc *glwRctx) {
 // androidReset — C: android_reset (glw_video_android.c:114-135).
 func androidReset(gv *GlwVideo) {
 	agr := agrOf(gv)
-	av := (*androidVideo)(gv.gvAux)
-
-	var a C.ml_vw_destroy_args
-	a.vrp = C.jobject(agr.vrp)
-	a.vr = C.jobject(av.videoRenderer)
-	a.cls = C.jclass(av.videoRendererClass)
-	C.ml_jd_destroy(&a)
+	glwAndroidVideoRetire(gv, func(av *androidVideo) {
+		var a C.ml_vw_destroy_args
+		a.vrp = C.jobject(agr.vrp)
+		a.vr = C.jobject(av.videoRenderer)
+		a.cls = C.jclass(av.videoRendererClass)
+		C.ml_jd_destroy(&a)
+	})
 }
 
-// androidYuvpDeliver — C: android_yuvp_deliver
-// (glw_video_android.c:140-218): waits on the audio clock, converts
-// the YUV frame into the ANativeWindow buffer, posts it.
+// androidYuvpDeliver — the JNI half of glwAndroidYuvpDeliver: converts
+// the YUV frame into the ANativeWindow buffer and posts it.
 func androidYuvpDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 	gve *glwVideoEngine) int {
 	if C.ml_jd_start(unsafe.Pointer(arch.JVM)) != 0 {
 		return -1
 	}
-	if glwVideoConfigure(gv, gve) != 0 {
-		return -1
-	}
-	av := (*androidVideo)(gv.gvAux)
-	mp := gv.gvMp
-
-	var aclock, pts int64
-	var aEpoch int64
-	noAudioPacing := false
-
-	for { // C: recheck:
-		if gv.w.glwFlags&glwDestroying != 0 {
-			return -1
+	return glwAndroidYuvpDeliver(fi, gv, gve, func(av *androidVideo) {
+		var a C.ml_vw_frame_args
+		a.vr = C.jobject(av.videoRenderer)
+		a.cls = C.jclass(av.videoRendererClass)
+		a.w = C.int(fi.Width)
+		a.h = C.int(fi.Height)
+		var y, u, v *C.uint8_t
+		var ys, us, vs C.int
+		if len(fi.Data[0]) > 0 {
+			y = (*C.uint8_t)(unsafe.Pointer(&fi.Data[0][0]))
+			ys = C.int(fi.Pitch[0])
 		}
-		now := arch.GetAvtime()
-		mp.ClockMutex.Lock()
-		aclock = mp.AudioClock + now - mp.AudioClockAvtime + mp.AVDelta
-		aEpoch = mp.AudioClockEpoch
-		mp.ClockMutex.Unlock()
-
-		pts = fi.PTS
-		deadline, _, wait, pacing := glwVideoAndroidDeadline(
-			av.noAudioPacer, pts, fi.Duration, fi.Epoch, aclock, aEpoch, now)
-		if !pacing {
-			av.noAudioPacer = glwVideoPacer{}
+		if len(fi.Data[2]) > 0 {
+			u = (*C.uint8_t)(unsafe.Pointer(&fi.Data[2][0]))
+			us = C.int(fi.Pitch[2])
 		}
-		if wait {
-			waittime := deadline - now
-			if waittime > 100000 {
-				waittime = 100000
-			}
-			gv.gvSurfaceMutex.Unlock()
-			abort := glwVideoFlushPending(mp)
-			if !abort {
-				time.Sleep(time.Duration(waittime) * time.Microsecond)
-			}
-			gv.gvSurfaceMutex.Lock()
-			if abort {
-				return -1
-			}
-			continue
+		if len(fi.Data[1]) > 0 {
+			v = (*C.uint8_t)(unsafe.Pointer(&fi.Data[1][0]))
+			vs = C.int(fi.Pitch[1])
 		}
-		noAudioPacing = pacing
-		break
-	}
-
-	av.pts = pts
-
-	var a C.ml_vw_frame_args
-	a.vr = C.jobject(av.videoRenderer)
-	a.cls = C.jclass(av.videoRendererClass)
-	a.w = C.int(fi.Width)
-	a.h = C.int(fi.Height)
-	var y, u, v *C.uint8_t
-	var ys, us, vs C.int
-	if len(fi.Data[0]) > 0 {
-		y = (*C.uint8_t)(unsafe.Pointer(&fi.Data[0][0]))
-		ys = C.int(fi.Pitch[0])
-	}
-	if len(fi.Data[2]) > 0 {
-		u = (*C.uint8_t)(unsafe.Pointer(&fi.Data[2][0]))
-		us = C.int(fi.Pitch[2])
-	}
-	if len(fi.Data[1]) > 0 {
-		v = (*C.uint8_t)(unsafe.Pointer(&fi.Data[1][0]))
-		vs = C.int(fi.Pitch[1])
-	}
-	// C: hts_mutex_unlock(&gv->gv_surface_mutex) around the blocking
-	// ANativeWindow_lock (glw_video_android.c:224-226); here the whole
-	// posted job contains it — dequeueBuffer may wait for the consumer
-	// and must not hold the GL renderer out of the mutex.
-	gv.gvSurfaceMutex.Unlock()
-	C.ml_jd_post_frame(&a, y, u, v, ys, us, vs)
-	gv.gvSurfaceMutex.Lock()
-	if noAudioPacing {
-		_, anchorAt, _, _ := glwVideoAndroidDeadline(
-			av.noAudioPacer, fi.PTS, fi.Duration, fi.Epoch, aclock, aEpoch, arch.GetAvtime())
-		av.noAudioPacer.markReleased(fi.PTS, fi.Epoch, anchorAt)
-	}
-	return 0
+		C.ml_jd_post_frame(&a, y, u, v, ys, us, vs)
+	})
 }
 
 // glwAndroidVideoYuvp — C: glw_android_video_yuvp
@@ -440,23 +378,27 @@ var glwAndroidVideoYuvp = glwVideoEngine{
 // (glw_video_android.c:285-317): polls getSurfaceUnlocked until the
 // Java side hands back a Surface, returns it as int (C truncates the
 // jobject to int — canonical behaviour kept via unsafe.Pointer).
+// 0 is a failure, mediacore.SurfaceWaitCancelled a wait to repeat.
 func surfaceSetCodec(mc *mediacore.MediaCodec, gv *GlwVideo,
 	fi *mediacore.FrameInfo, gve *glwVideoEngine) int {
+	if gv.w.glwFlags&glwDestroying != 0 {
+		return mediacore.SurfaceWaitCancelled
+	}
 	if C.ml_jd_start(unsafe.Pointer(arch.JVM)) != 0 {
 		return 0
 	}
-	if glwVideoConfigure(gv, gve) != 0 {
-		return 0
+	av, answer := glwAndroidCodecRenderer(gv, gve)
+	if av == nil {
+		return answer
 	}
-	av := (*androidVideo)(gv.gvAux)
 
-	for {
-		surface := C.ml_jd_get_surf(C.jobject(av.videoRenderer))
-		if surface != 0 {
-			return int(uintptr(unsafe.Pointer(surface)))
-		}
-		time.Sleep(10 * time.Millisecond)
+	surface := glwAndroidSurfaceWait(gv, av, mc, func() uintptr {
+		return uintptr(unsafe.Pointer(C.ml_jd_get_surf(C.jobject(av.videoRenderer))))
+	})
+	if surface == 0 {
+		return mediacore.SurfaceWaitCancelled
 	}
+	return int(surface)
 }
 
 // surfaceDeliver — C: surface_deliver (glw_video_android.c:320-382):
@@ -467,6 +409,9 @@ func surfaceDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 		return -1
 	}
 	av := (*androidVideo)(gv.gvAux)
+	if av == nil {
+		return -1
+	}
 	mp := gv.gvMp
 	if fi.UpdatePtsOnly {
 		av.pts = fi.PTS

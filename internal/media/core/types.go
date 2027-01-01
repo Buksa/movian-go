@@ -81,6 +81,10 @@ type FrameInfo struct {
 // VideoFrameDeliver is a callback for delivering video frames
 type VideoFrameDeliver func(fi *FrameInfo) error
 
+// SurfaceWaitCancelled is returned by MediaPipe.SetVideoCodec when the wait for
+// the surface ended without one: nothing failed, ask again later.
+const SurfaceWaitCancelled = -2
+
 // SetVideoCodec sets the video codec
 type SetVideoCodec func(mc *MediaCodec) error
 
@@ -462,6 +466,11 @@ type MediaCodec struct {
 	Close        func(mc *MediaCodec)
 	Restart      func(mc *MediaCodec)
 	Reconfigure  func(mc *MediaCodec, fi *FrameInfo)
+
+	// Suspend — Go addition: the decoder moves on to another codec, so
+	// let go of the video surface. The codec opens again at its next
+	// buffer. With vd and mq the frames still inside are delivered first.
+	Suspend func(mc *MediaCodec, vd any, mq *MediaQueue)
 
 	Release func(*MediaCodec) error
 	SARNum  int

@@ -3,6 +3,8 @@ package com.moviango.mediaplayer;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import android.os.Handler;
 
@@ -423,16 +425,34 @@ public class GLWActivity extends Activity implements VideoRendererProvider {
     @Override
     public VideoRenderer createVideoRenderer() throws Exception {
 
+        final VideoRenderer[] added = new VideoRenderer[1]; // UI thread only
+
         RunnableFuture<VideoRenderer> f = new FutureTask<VideoRenderer>(new Callable<VideoRenderer>() {
                 public VideoRenderer call() {
                     VideoRenderer vr = new VideoRenderer(GLWActivity.this);
                     mRoot.addView(vr);
+                    added[0] = vr;
                     return vr;
                 }
             });
 
         runOnUiThread(f);
-        return f.get();
+        // Bounded: on stop the UI thread waits for a lock that the caller
+        // holds, and would never run f.
+        try {
+            return f.get(3, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            f.cancel(false);
+            // cancel does not stop a running f. This is posted behind it.
+            runOnUiThread(new Runnable() {
+                    public void run() {
+                        if (added[0] != null) {
+                            mRoot.removeView(added[0]);
+                        }
+                    }
+                });
+            throw e;
+        }
     }
 
     @Override

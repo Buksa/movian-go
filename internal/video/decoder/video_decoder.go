@@ -433,6 +433,7 @@ func (vd *VideoDecoder) decoderThread() {
 				// Final flush, sent from mp_shutdown(). Release the
 				// codec so the last reference (mc_current) closes it.
 				if mcCurrent != nil {
+					suspendCodec(mcCurrent, nil, nil)
 					mediacore.MediaCodecDeref(mcCurrent)
 					mcCurrent = nil
 				}
@@ -452,6 +453,9 @@ func (vd *VideoDecoder) decoderThread() {
 		case mediacore.MBVideo:
 			if mc != mcCurrent {
 				if mcCurrent != nil {
+					// Its last frames play out before the next
+					// codec takes the surface.
+					suspendCodec(mcCurrent, vd, mq)
 					mediacore.MediaCodecDeref(mcCurrent)
 					if mp.SetVideoCodec != nil {
 						mp.SetVideoCodec(mediacore.FourCCNone, nil,
@@ -577,6 +581,7 @@ func (vd *VideoDecoder) decoderThread() {
 	mp.Mutex.Unlock()
 
 	if mcCurrent != nil {
+		suspendCodec(mcCurrent, nil, nil)
 		mediacore.MediaCodecDeref(mcCurrent)
 		if mp.SetVideoCodec != nil {
 			mp.SetVideoCodec(mediacore.FourCCNone, nil,
@@ -594,6 +599,15 @@ func (vd *VideoDecoder) decoderThread() {
 	vd.Frame = nil
 
 	close(vd.done)
+}
+
+// suspendCodec makes a codec that a demuxer still holds let go of the
+// surface; see MediaCodec.Suspend. A nil vd drops the frames inside it.
+func suspendCodec(mc *mediacore.MediaCodec, vd *VideoDecoder,
+	mq *mediacore.MediaQueue) {
+	if mc.Suspend != nil {
+		mc.Suspend(mc, vd, mq)
+	}
 }
 
 // NewVideoDecoder — C: video_decoder_create (video_decoder.c:502-516)

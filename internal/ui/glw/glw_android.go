@@ -455,10 +455,11 @@ func GlwDestroy(envP unsafe.Pointer, id int32) {
 	}
 	glwUnlock(gr)
 
-	C.ml_jni_del_global_ref(env, agr.vrp)
-
 	glwUnloadUniverse(gr)
 	glwFini(gr)
+	// After the universe: unloading it destroys the video widgets, whose
+	// reset calls the provider (C deletes the reference first).
+	C.ml_jni_del_global_ref(env, agr.vrp)
 	glwReleaseRoot(gr)
 
 	cgo.Handle(id).Delete()

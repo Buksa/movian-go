@@ -39,6 +39,31 @@ static AVEncryptionInitInfo *ml_packet_encryption_init_info(void *pkt) {
     return av_encryption_init_info_get_side_data(sd, sz);
 }
 
+// ml_packet_set_encryption_info — attach info to pkt as ENCRYPTION_INFO side
+// data, the way the mov demuxer does.
+static int ml_packet_set_encryption_info(void *pkt, uint32_t scheme,
+        const uint8_t *key_id, uint32_t key_id_size,
+        const uint8_t *iv, uint32_t iv_size) {
+    AVEncryptionInfo *ei = av_encryption_info_alloc(0, key_id_size, iv_size);
+    size_t sz = 0;
+    uint8_t *sd;
+    if (ei == NULL)
+        return -1;
+    ei->scheme = scheme;
+    memcpy(ei->key_id, key_id, key_id_size);
+    memcpy(ei->iv, iv, iv_size);
+    sd = av_encryption_info_add_side_data(ei, &sz);
+    av_encryption_info_free(ei);
+    if (sd == NULL)
+        return -1;
+    if (av_packet_add_side_data((AVPacket *)pkt,
+                                AV_PKT_DATA_ENCRYPTION_INFO, sd, sz) < 0) {
+        av_free(sd);
+        return -1;
+    }
+    return 0;
+}
+
 // ml_packet_data — raw payload pointer/size of an AVPacket for
 // in-place decryption before avcodec_send_packet.
 static uint8_t *ml_packet_data(void *pkt) {
@@ -124,6 +149,17 @@ func PacketEncryptionInitInfos(pkt *libav.AVPacket) []*cenc.PSSHBox {
 		out = append(out, b)
 	}
 	return out
+}
+
+// SetPacketEncryptionInfo is the reverse of PacketEncryptionInfo, for a sample
+// without subsamples. The tests make encrypted packets with it.
+func SetPacketEncryptionInfo(pkt *libav.AVPacket, info *cenc.SampleInfo) bool {
+	if len(info.KeyID) == 0 || len(info.IV) == 0 {
+		return false
+	}
+	return C.ml_packet_set_encryption_info(pkt.CPtr(), C.uint32_t(info.Scheme),
+		(*C.uint8_t)(unsafe.Pointer(&info.KeyID[0])), C.uint32_t(len(info.KeyID)),
+		(*C.uint8_t)(unsafe.Pointer(&info.IV[0])), C.uint32_t(len(info.IV))) == 0
 }
 
 // PacketData returns the raw payload of a raw *C.AVPacket as a Go
