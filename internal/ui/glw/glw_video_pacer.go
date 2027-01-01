@@ -104,3 +104,16 @@ func glwVideoFlushPending(mp *mediacore.MediaPipe) bool {
 	}
 	return false
 }
+
+// glwVideoCodecChangePending reports whether video of a codec other than mc is
+// queued.
+func glwVideoCodecChangePending(mp *mediacore.MediaPipe, mc *mediacore.MediaCodec) bool {
+	mp.Mutex.Lock()
+	defer mp.Mutex.Unlock()
+	for _, mb := range mp.Video.DataQueue {
+		if mb.DataType == int(mediacore.MBVideo) && mb.Codec != nil && mb.Codec != mc {
+			return true
+		}
+	}
+	return false
+}
