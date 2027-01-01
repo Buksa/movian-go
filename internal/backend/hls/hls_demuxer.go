@@ -755,8 +755,9 @@ func hlsPlay(h *hls, mp *mediacore.MediaPipe,
 
 	mediacore.MpEventSetCallback(mp, hlsEventCallback, h)
 
-	start := h.mm.PlayInfoGetRestartPos(canonicalURL,
-		va.Title, va.ResumeMode) * 1000
+	start, aborted := h.mm.PlayInfoGetRestartPos(canonicalURL,
+		va.Title, va.ResumeMode, mp.WatchPlayEnd)
+	start *= 1000
 	if start != 0 {
 		h.ts.Trace(trace.TRACE_DEBUG, "HLS",
 			"Attempting to resume from %.2f seconds",
@@ -772,7 +773,7 @@ func hlsPlay(h *hls, mp *mediacore.MediaPipe,
 		h.SubScanningDone = true
 	}
 
-	for {
+	for !aborted {
 		if h.Primary.NoFunctionalStreams {
 			if h.LastError != hlsErrorOK {
 				return nil, fmt.Errorf("No playable streams -- %s",
