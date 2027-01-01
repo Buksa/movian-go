@@ -179,6 +179,8 @@ static void ml_ffmc_install_log(void) {
 */
 import "C"
 import (
+	"errors"
+	"fmt"
 	"runtime"
 	"unsafe"
 
@@ -192,32 +194,27 @@ import (
 // (C: (*JVM)->GetEnv(JVM, &env, JNI_VERSION_1_6)).
 func jniEnv() *C.JNIEnv { return (*C.JNIEnv)(unsafe.Pointer(arch.JNIEnv())) }
 
-// ffmcState — per-codec state for the FFmpeg MediaCodec decoder.
-// The AVCodecContext itself lives in mc.Ctx (freed by the generic
-// media_codec deref before mc.Close runs).
+// ffmcState — per-codec state for the FFmpeg MediaCodec decoder; the
+// hardware half of a lateCodec. The surface, the device context and the
+// AVCodecContext in mc.Ctx exist only while the codec is open.
 type ffmcState struct {
-	devbuf     unsafe.Pointer // AVBufferRef* — the MEDIACODEC hwdevice ctx
-	surface    unsafe.Pointer // jobject — global ref, freed in Close
-	frame      *libav.AVFrame // persistent receive frame
+	codec      unsafe.Pointer // const AVCodec*
+	params     unsafe.Pointer // AVCodecContext*, never opened: what each open copies
+	fi         mediacore.FrameInfo
 	mp         *mediacore.MediaPipe
+	devbuf     unsafe.Pointer // AVBufferRef* — the MEDIACODEC hwdevice ctx
+	surface    unsafe.Pointer // jobject — global ref, deleted in release
+	frame      *libav.AVFrame // persistent receive frame
 	width      int
 	height     int
 	h264Parser decoder.H264Parser
 
-	// Deferred-open state: *_mediacodec video decoders REQUIRE
-	// SPS/PPS in ctx->extradata (they build MediaFormat csd-0/1 at
-	// configure). MPEG-TS carries them only in-band, and
-	// find_stream_info may finish probing before the first SPS on a
-	// mid-GOP tune — so with no extradata we buffer packets, harvest
-	// the parameter sets ourselves and open lazily.
-	ctx          unsafe.Pointer // raw AVCodecContext* until opened
-	codec        unsafe.Pointer // const AVCodec*
-	pending      bool           // decoder not yet opened
-	dead         bool           // gave up waiting for parameter sets
-	preopen      []*mediacore.MediaBuf
-	preopenBytes int
-	ps           map[int][]byte // NAL type -> Annex-B unit collected
-	diagN        int            // frames logged for diagnostics
+	// *_mediacodec video decoders REQUIRE SPS/PPS in ctx->extradata (they
+	// build MediaFormat csd-0/1 at configure). MPEG-TS carries them only
+	// in-band, so without extradata they are harvested from the buffers
+	// before the decoder is opened.
+	parameterSets
+	diagN int // frames logged for diagnostics
 }
 
 // ffmcDecoderName maps AV_CODEC_ID_* to the FFmpeg *_mediacodec
@@ -243,107 +240,6 @@ func ffmcDecoderName(id mediacore.CodecID) string {
 		return "av1_mediacodec"
 	}
 	return ""
-}
-
-// ffmcRequiredNALs — the parameter-set NAL types *_set_extradata
-// needs in extradata, per codec. H.264 wants SPS+PPS, HEVC
-// VPS+SPS+PPS; other mediacodec decoders tolerate empty extradata
-// (common_set_extradata only sets csd-0 when present).
-func ffmcRequiredNALs(id mediacore.CodecID) []int {
-	switch id {
-	case mediacore.CodecID(C.AV_CODEC_ID_H264):
-		return []int{7, 8}
-	case mediacore.CodecID(C.AV_CODEC_ID_HEVC):
-		return []int{32, 33, 34}
-	}
-	return nil
-}
-
-// ffmcNALType — NAL unit type from its header byte: H.264 keeps it in
-// the low 5 bits, HEVC in bits 1-6 (2-byte header).
-func ffmcNALType(id mediacore.CodecID, b byte) int {
-	if id == mediacore.CodecID(C.AV_CODEC_ID_HEVC) {
-		return int(b>>1) & 0x3f
-	}
-	return int(b) & 0x1f
-}
-
-// ffmcHarvestNALs scans an Annex-B buffer for parameter-set NALs and
-// stores the first unit of each type in ps.
-func ffmcHarvestNALs(id mediacore.CodecID, data []byte,
-	ps map[int][]byte) {
-	required := ffmcRequiredNALs(id)
-	if len(required) == 0 {
-		return
-	}
-	i := 0
-	for i+4 <= len(data) {
-		var nalStart int
-		switch {
-		case data[i] == 0 && data[i+1] == 0 && data[i+2] == 1:
-			nalStart = i + 3
-		case data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 &&
-			data[i+3] == 1:
-			nalStart = i + 4
-		default:
-			i++
-			continue
-		}
-		if nalStart >= len(data) {
-			break
-		}
-		nalType := ffmcNALType(id, data[nalStart])
-		// Unit ends at the next start code (or end of buffer).
-		j := nalStart + 1
-		for j+3 <= len(data) {
-			if data[j] == 0 && data[j+1] == 0 &&
-				(data[j+2] == 1 ||
-					(j+4 <= len(data) && data[j+2] == 0 &&
-						data[j+3] == 1)) {
-				break
-			}
-			j++
-		}
-		if j > len(data) {
-			j = len(data)
-		}
-		for _, want := range required {
-			if nalType == want {
-				if _, have := ps[nalType]; !have {
-					unit := make([]byte, j-nalStart)
-					copy(unit, data[nalStart:j])
-					ps[nalType] = unit
-				}
-				break
-			}
-		}
-		i = j
-	}
-}
-
-// ffmcExtradataReady reports whether every required parameter set has
-// been harvested.
-func ffmcExtradataReady(id mediacore.CodecID, ps map[int][]byte) bool {
-	for _, want := range ffmcRequiredNALs(id) {
-		if ps[want] == nil {
-			return false
-		}
-	}
-	return true
-}
-
-// ffmcBuildExtradata concatenates the harvested units as Annex-B
-// extradata (4-byte start codes). ff_h264/hevc_decode_extradata parse
-// the non-avcC form and the decoder wraps each set into csd-0/1.
-func ffmcBuildExtradata(id mediacore.CodecID, ps map[int][]byte) []byte {
-	var out []byte
-	for _, want := range ffmcRequiredNALs(id) {
-		if unit := ps[want]; len(unit) > 0 {
-			out = append(out, 0, 0, 0, 1)
-			out = append(out, unit...)
-		}
-	}
-	return out
 }
 
 // ffmcStoreMeta — C: store_metadata (android_video_codec.c:297-314):
@@ -524,158 +420,102 @@ func ffmcSend(mc *mediacore.MediaCodec, vd *decoder.VideoDecoder,
 	}
 }
 
-// ffmcPending — decode path while the decoder waits for SPS/PPS:
-// buffers packets, harvests parameter sets from the Annex-B stream
-// (what lavf's extract_extradata does inside the probe window, here
-// unbounded) and opens once complete. Packets before the first SPS
-// are undecodable anyway, so nothing is lost by holding them.
-func ffmcPending(mc *mediacore.MediaCodec, st *ffmcState,
-	vd *decoder.VideoDecoder, mq *mediacore.MediaQueue,
-	mb *mediacore.MediaBuf) {
-	if mb == nil || mb.Flags.Flush || st.dead {
-		st.preopen = nil
-		st.preopenBytes = 0
-		return
-	}
-
-	data := mb.Data
-	if mb.Pkt != nil {
-		data = mb.Pkt.Payload()
-	}
-	if len(data) == 0 {
-		return
-	}
-
-	cpy := make([]byte, len(data))
-	copy(cpy, data)
-	mbc := *mb
-	mbc.Data = cpy
-	mbc.Size = len(cpy)
-	mbc.Pkt = nil // replay goes through the Data branch
-	st.preopen = append(st.preopen, &mbc)
-	st.preopenBytes += len(cpy)
-
-	if st.ps == nil {
-		st.ps = make(map[int][]byte)
-	}
-	ffmcHarvestNALs(mc.CodecID, cpy, st.ps)
-
-	if !ffmcExtradataReady(mc.CodecID, st.ps) {
-		if st.preopenBytes > 16<<20 {
-			// ~16MB without parameter sets — either the stream is
-			// not Annex-B or it really lacks in-band SPS. Give up:
-			// the codec stays closed and packets are dropped.
-			lavTS.Error("MediaCodec",
-				"no parameter sets in stream, codec never opened")
-			st.dead = true
-			st.preopen = nil
+// open takes the video surface and opens the decoder for mb. Packets before
+// the parameter sets are undecodable anyway, so it asks for more until they
+// are complete (what lavf's extract_extradata does inside the probe window,
+// here bounded by lateCodec).
+func (st *ffmcState) open(mc *mediacore.MediaCodec, mb *mediacore.MediaBuf) (bool, error) {
+	var harvested []byte
+	if len(ffmcRequiredNALs(mc.CodecID)) > 0 &&
+		C.ml_ffmc_has_extradata(st.params) == 0 {
+		var ready bool
+		if harvested, ready = st.harvest(mc.CodecID, mb.Payload()); !ready {
+			return false, nil
 		}
-		return
 	}
 
-	extradata := ffmcBuildExtradata(mc.CodecID, st.ps)
-	if C.ml_ffmc_set_extradata(st.ctx,
-		unsafe.Pointer(&extradata[0]),
-		C.int(len(extradata))) < 0 {
-		lavTS.Error("MediaCodec", "extradata alloc failed")
-		st.dead = true
-		st.preopen = nil
-		return
+	// Output surface — same 'SURF' handshake the JNI codec used:
+	// MediaPipe.SetVideoCodec blocks until the Java renderer hands
+	// back a Surface, returned here as a jobject.
+	surface := st.mp.SetVideoCodec(mediacore.FourCCSURF, mc,
+		st.mp.VideoFrameOpaque, &st.fi)
+	if surface == mediacore.SurfaceWaitCancelled {
+		return false, errSurfaceWaitCancelled
 	}
-	if ret := C.ml_ffmc_open(st.ctx, st.codec,
+	if surface <= 0 {
+		return false, errors.New("no output surface")
+	}
+	// SetVideoCodec hands back a Surface that is already a global ref
+	// (ml_vw_surf_job); st adopts it at once, so that every failure below
+	// deletes it through release.
+	st.surface = unsafe.Pointer(uintptr(surface))
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if jniEnv() == nil {
+		return false, errors.New("no JNIEnv")
+	}
+
+	st.devbuf = C.ml_ffmc_hwdevice_alloc()
+	if st.devbuf == nil {
+		return false, errors.New("hwdevice_ctx_alloc failed")
+	}
+	if ret := C.ml_ffmc_hwdevice_init(st.devbuf, st.surface); ret < 0 {
+		return false, fmt.Errorf("hwdevice_ctx_init failed: %d", int(ret))
+	}
+
+	ctx := C.ml_ffmc_alloc_ctx(st.codec)
+	if ctx == nil {
+		return false, errors.New("alloc_context3 failed")
+	}
+	fail := func(err error) (bool, error) {
+		C.ml_ffmc_free_ctx(&ctx)
+		return false, err
+	}
+	if C.copy_codec_context(ctx, st.params) < 0 {
+		return fail(errors.New("codec parameters copy failed"))
+	}
+	if len(harvested) > 0 && C.ml_ffmc_set_extradata(ctx,
+		unsafe.Pointer(&harvested[0]), C.int(len(harvested))) < 0 {
+		return fail(errors.New("extradata alloc failed"))
+	}
+	C.ml_ffmc_configure(ctx)
+	C.ml_ffmc_set_hwdevice(ctx, C.ml_ffmc_buffer_ref(st.devbuf))
+	if ret := C.ml_ffmc_open(ctx, st.codec,
 		C.int(st.width), C.int(st.height)); ret < 0 {
-		lavTS.Error("MediaCodec",
-			"deferred open failed: %d", int(ret))
-		st.dead = true
-		st.preopen = nil
-		return
+		return fail(fmt.Errorf("avcodec_open2 failed: %d", int(ret)))
 	}
 
-	mc.Ctx = libav.WrapAVCodecContext(st.ctx)
-	st.ctx = nil
-	st.pending = false
-	lavTS.Debug("Video",
-		"FFmpeg MediaCodec opened after harvesting %d buffered packets",
-		len(st.preopen))
-
-	for _, pmb := range st.preopen {
-		ffmcSend(mc, vd, st, pmb)
-	}
-	st.preopen = nil
-	st.preopenBytes = 0
-	ffmcReceive(mc, st, vd, mq)
+	mc.Ctx = libav.WrapAVCodecContext(ctx)
+	lavTS.Debug("Video", "FFmpeg MediaCodec (NDK) opened")
+	return true, nil
 }
 
-// ffmcDecode — media_codec decode callback. Replaces the JNI
-// queueInputBuffer/dequeueOutputBuffer loop with
-// avcodec_send_packet / avcodec_receive_frame.
-func ffmcDecode(mc *mediacore.MediaCodec, vdi any,
-	mq *mediacore.MediaQueue, mb *mediacore.MediaBuf, reqsize int) {
-	st, _ := mc.Opaque.(*ffmcState)
-	vd, _ := vdi.(*decoder.VideoDecoder)
-	if st == nil || vd == nil {
-		return
-	}
-
-	if st.pending {
-		ffmcPending(mc, st, vd, mq, mb)
-		return
-	}
-	if st.dead || mc.Ctx == nil {
-		return
-	}
-
-	if mb == nil {
-		// C: EOS — feed a NULL packet and drain.
-		avcodecSendPacket(mc.Ctx, nil)
-		ffmcReceive(mc, st, vd, mq)
-		return
-	}
-
-	if mb.Flags.Flush {
-		// C: a flush-tagged buffer drains the decoder before the next
-		// segment's packets, then resets it for reuse.
-		avcodecSendPacket(mc.Ctx, nil)
-		ffmcReceive(mc, st, vd, mq)
-		avcodecFlushBuffers(mc.Ctx)
-		return
-	}
-
+func (st *ffmcState) send(mc *mediacore.MediaCodec, vd *decoder.VideoDecoder,
+	mq *mediacore.MediaQueue, mb *mediacore.MediaBuf) {
 	ffmcSend(mc, vd, st, mb)
 	ffmcReceive(mc, st, vd, mq)
 }
 
-// ffmcFlush — C: android_codec_flush → MediaCodec.flush.
-// avcodec_flush_buffers forwards to ff_mediacodec_dec_flush which
-// flushes the codec and releases pending output buffers.
-func ffmcFlush(mc *mediacore.MediaCodec, vdi any) {
-	if mc == nil {
-		return
-	}
-	if st, _ := mc.Opaque.(*ffmcState); st != nil && st.pending {
-		st.preopen = nil
-		st.preopenBytes = 0
-		return
-	}
-	if mc.Ctx != nil {
-		avcodecFlushBuffers(mc.Ctx)
-	}
+// drain — C: EOS — feed a NULL packet and take the remaining frames.
+func (st *ffmcState) drain(mc *mediacore.MediaCodec, vd *decoder.VideoDecoder,
+	mq *mediacore.MediaQueue) {
+	avcodecSendPacket(mc.Ctx, nil)
+	ffmcReceive(mc, st, vd, mq)
 }
 
-// ffmcClose — frees the codec's own resources. mc.Ctx is already gone:
-// the generic media_codec deref frees it before calling mc.Close; a
-// never-opened context (pending) is freed here instead.
-func ffmcClose(mc *mediacore.MediaCodec) {
-	st, _ := mc.Opaque.(*ffmcState)
-	if st == nil {
-		return
-	}
-	if st.ctx != nil {
-		C.ml_ffmc_free_ctx(&st.ctx)
-	}
-	if st.frame != nil {
-		libav.AvFrameFree(st.frame)
-		st.frame = nil
+// reset — C: android_codec_flush → MediaCodec.flush.
+// avcodec_flush_buffers forwards to ff_mediacodec_dec_flush which
+// flushes the codec and releases pending output buffers.
+func (st *ffmcState) reset(mc *mediacore.MediaCodec) {
+	avcodecFlushBuffers(mc.Ctx)
+}
+
+// release closes the decoder, which disconnects it from the surface.
+func (st *ffmcState) release(mc *mediacore.MediaCodec) {
+	if mc.Ctx != nil {
+		libav.AvcodecFreeContext(mc.Ctx)
+		mc.Ctx = nil
 	}
 	// The device ctx does not own the surface global ref — delete it
 	// after the decoder is gone.
@@ -684,18 +524,53 @@ func ffmcClose(mc *mediacore.MediaCodec) {
 		st.devbuf = nil
 	}
 	if st.surface != nil {
-		if env := jniEnv(); env != nil {
-			C.ml_ffmc_delete_global_ref(unsafe.Pointer(env),
-				st.surface)
-		}
+		deleteSurface(st.surface)
 		st.surface = nil
 	}
-	mc.Opaque = nil
+	st.forget()
+	st.h264Parser = decoder.H264Parser{}
 }
 
-// ffmcOpen — media_codec open callback. Picks the FFmpeg
-// *_mediacodec decoder, binds the app's Surface as ANativeWindow
-// through an AVMediaCodecDeviceContext and forces the NDK backend.
+// deleteSurface gives back the global ref of a Surface. A thread that cannot
+// attach to the JVM leaves it to another one.
+func deleteSurface(ref unsafe.Pointer) {
+	del := func() bool {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		env := jniEnv()
+		if env != nil {
+			C.ml_ffmc_delete_global_ref(unsafe.Pointer(env), ref)
+		}
+		return env != nil
+	}
+	if !del() {
+		// A new goroutine cannot run on a thread that is locked here.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		done := make(chan bool)
+		go func() { done <- del() }()
+		if !<-done {
+			lavTS.Error("MediaCodec", "the Surface reference is leaked")
+		}
+	}
+}
+
+// close frees everything. The generic media_codec deref has already freed
+// mc.Ctx when it calls this.
+func (st *ffmcState) close(mc *mediacore.MediaCodec) {
+	st.release(mc)
+	if st.params != nil {
+		C.ml_ffmc_free_ctx(&st.params)
+	}
+	if st.frame != nil {
+		libav.AvFrameFree(st.frame)
+		st.frame = nil
+	}
+}
+
+// ffmcOpen — media_codec open callback. Picks the FFmpeg *_mediacodec
+// decoder and keeps what opening it needs; the Surface is bound and the
+// decoder opened when the first buffer is decoded (see lateCodec).
 func ffmcOpen(mc *mediacore.MediaCodec, mcp *mediacore.MediaCodecParams,
 	mp *mediacore.MediaPipe) int {
 	// arch.JVM is populated by JNI_OnLoad — which runs after Go init
@@ -721,15 +596,19 @@ func ffmcOpen(mc *mediacore.MediaCodec, mcp *mediacore.MediaCodecParams,
 		lavTS.Debug("Video", "MediaCodec skipped: %s not built", name)
 		return 1
 	}
+	if mp.SetVideoCodec == nil {
+		lavTS.Debug("Video", "MediaCodec skipped: no output surface")
+		return 1
+	}
 
-	ctx := C.ml_ffmc_alloc_ctx(codec)
-	if ctx == nil {
+	params := C.ml_ffmc_alloc_ctx(codec)
+	if params == nil {
 		lavTS.Debug("Video", "MediaCodec skipped: alloc_context3 failed")
 		return 1
 	}
 	fail := func(what string) int {
 		lavTS.Debug("Video", "MediaCodec skipped: %s", what)
-		C.ml_ffmc_free_ctx(&ctx)
+		C.ml_ffmc_free_ctx(&params)
 		return 1
 	}
 
@@ -737,109 +616,36 @@ func ffmcOpen(mc *mediacore.MediaCodec, mcp *mediacore.MediaCodecParams,
 	// the mediacodec decoder parses avcC/hvcC extradata itself and
 	// applies mp4toannexb internally for AVC input.
 	if mc.FmtCtx != nil {
-		C.copy_codec_context(ctx, mc.FmtCtx.CPtr())
+		C.copy_codec_context(params, mc.FmtCtx.CPtr())
 	}
-	if mcp != nil && len(mcp.ExtraData) > 0 {
-		if C.ml_ffmc_set_extradata(ctx,
-			unsafe.Pointer(&mcp.ExtraData[0]),
-			C.int(len(mcp.ExtraData))) < 0 {
-			return fail("extradata alloc failed")
-		}
-	}
-
-	C.ml_ffmc_configure(ctx)
-
-	// Output surface — same 'SURF' handshake the JNI codec used:
-	// MediaPipe.SetVideoCodec blocks until the Java renderer hands
-	// back a Surface, returned here as a jobject.
-	var fi mediacore.FrameInfo
+	var extra []byte
 	w, h := 0, 0
 	if mcp != nil {
 		w, h = mcp.Width, mcp.Height
+		extra = append(extra, mcp.ExtraData...)
 	}
-	fi.DARNum = w
-	fi.DARDen = h
+	if len(extra) > 0 && C.ml_ffmc_set_extradata(params,
+		unsafe.Pointer(&extra[0]), C.int(len(extra))) < 0 {
+		return fail("extradata alloc failed")
+	}
+
+	st := &ffmcState{codec: codec, params: params, width: w, height: h, mp: mp}
+	st.fi.DARNum = w
+	st.fi.DARDen = h
 	if mc.SARNum != 0 {
-		fi.DARNum *= mc.SARNum
-		fi.DARDen *= mc.SARDen
+		st.fi.DARNum *= mc.SARNum
+		st.fi.DARDen *= mc.SARDen
 	}
-	fi.Height = h
-	surface := 0
-	if mp.SetVideoCodec != nil {
-		surface = mp.SetVideoCodec(mediacore.FourCCSURF, mc,
-			mp.VideoFrameOpaque, &fi)
-	}
-	if surface <= 0 {
-		return fail("no output surface")
-	}
-
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	env := jniEnv()
-	if env == nil {
-		return fail("no JNIEnv")
-	}
-
-	// SetVideoCodec hands back a Surface that is already a global ref
-	// (ml_vw_surf_job); we adopt it and must DeleteGlobalRef it once.
-	gsurface := unsafe.Pointer(uintptr(surface))
-
-	st := &ffmcState{surface: gsurface, width: w, height: h, mp: mp}
-
-	st.devbuf = C.ml_ffmc_hwdevice_alloc()
-	if st.devbuf == nil {
-		C.ml_ffmc_delete_global_ref(unsafe.Pointer(env), gsurface)
-		return fail("hwdevice_ctx_alloc failed")
-	}
-	if ret := C.ml_ffmc_hwdevice_init(st.devbuf, gsurface); ret < 0 {
-		lavTS.Debug("Video", "MediaCodec skipped: hwdevice init %d",
-			int(ret))
-		C.ml_ffmc_delete_global_ref(unsafe.Pointer(env), gsurface)
-		C.ml_ffmc_buffer_unref(&st.devbuf)
-		return fail("hwdevice_ctx_init failed")
-	}
-
-	C.ml_ffmc_set_hwdevice(ctx, C.ml_ffmc_buffer_ref(st.devbuf))
-
+	st.fi.Height = h
 	st.frame = libav.AvFrameAlloc()
 	if st.frame == nil {
-		C.ml_ffmc_delete_global_ref(unsafe.Pointer(env), gsurface)
-		C.ml_ffmc_buffer_unref(&st.devbuf)
 		return fail("frame alloc failed")
 	}
 
-	// Deferred open: h264/hevc need SPS/PPS in extradata; a mid-GOP
-	// tune can leave codecpar without them. Keep the ctx in st,
-	// buffer packets in Decode and open once harvested.
-	if len(ffmcRequiredNALs(mc.CodecID)) > 0 &&
-		C.ml_ffmc_has_extradata(ctx) == 0 {
-		st.ctx = ctx
-		st.codec = codec
-		st.pending = true
-		mc.Opaque = st
-		mc.Decode = ffmcDecode
-		mc.Flush = ffmcFlush
-		mc.Close = ffmcClose
-		lavTS.Debug("Video",
-			"MediaCodec: %s deferred until in-band parameter sets", name)
-		return 0
-	}
-
-	if ret := C.ml_ffmc_open(ctx, codec, C.int(w), C.int(h)); ret < 0 {
-		lavTS.Debug("Video", "MediaCodec skipped: open %s failed: %d",
-			name, int(ret))
-		C.ml_ffmc_delete_global_ref(unsafe.Pointer(env), gsurface)
-		C.ml_ffmc_buffer_unref(&st.devbuf)
-		return fail("avcodec_open2 failed")
-	}
-
-	mc.Ctx = libav.WrapAVCodecContext(ctx)
-	mc.Opaque = st
-	mc.Decode = ffmcDecode
-	mc.Flush = ffmcFlush
-	mc.Close = ffmcClose
-
-	lavTS.Debug("Video", "FFmpeg MediaCodec (NDK) opened for %s", name)
+	newLateCodec(mc, st, func(mc *mediacore.MediaCodec) error {
+		return MediaCodecCreateLavc(mc, &mediacore.MediaCodecParams{
+			ExtraData: extra, Width: w, Height: h}, mp)
+	})
 	return 0
 }
 
