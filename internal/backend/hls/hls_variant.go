@@ -346,7 +346,8 @@ func hlsBadVariant(hv *hlsVariant, err hlsError) {
 			seq++
 		}
 		// Keep the furthest failure of a run, so a segment before it cannot end the run.
-		if hv.CorruptionsLast == 0 || !hv.AudioFailureHasSeq || seq > hv.AudioFailureSeq {
+		newRun := hv.CorruptionsLast == 0 || hv.CorruptTimer < now-hlsCorruptionPeriodUs
+		if newRun || !hv.AudioFailureHasSeq || seq > hv.AudioFailureSeq {
 			hv.AudioFailureSeq = seq
 			hv.AudioFailureHasSeq = true
 		}

@@ -295,6 +295,10 @@ func TestLaterAudioSegmentEndsFailureRun(t *testing.T) {
 	fail(5)
 	complete(4, 2) // still before the furthest failure
 	complete(5, 0)
+	fail(5)
+	hv.CorruptTimer = 0 // the run expired
+	fail(3)
+	complete(3, 0)
 }
 
 func TestThreeTransientAudioFailuresDoNotAccumulate(t *testing.T) {
