@@ -165,6 +165,9 @@ type hlsVariant struct {
 	CorruptCounter  int   // C: hv_corrupt_counter
 	CorruptionsLast int   // C: hv_corruptions_last_period
 	CorruptTimer    int64 // C: hv_corrupt_timer
+	// Go extension: only successful completion of the failed segment clears its retry count.
+	AudioFailureSeq    int
+	AudioFailureHasSeq bool
 
 	SubsGroup  string // C: hv_subs_group
 	AudioGroup string // C: hv_audio_group
@@ -224,7 +227,9 @@ type hlsDemuxer struct {
 	DownloadBlocked        int   // C: hd_download_blocked
 
 	CurrentStream int // C: hd_current_stream
-	PendingStream int // C: hd_pending_stream
+	// Go extension: both fields are protected by MP.Mutex.
+	PendingStream    int // C: hd_pending_stream
+	SelectionPending bool
 
 	AudioCodec *mediacore.MediaCodec // C: hd_audio_codec
 
@@ -286,6 +291,7 @@ type hls struct {
 	LastTimestampPresented int64 // C: h_last_timestamp_presented
 	SubScanningDone        bool  // C: h_sub_scanning_done
 	EnqueuedSomething      bool  // C: h_enqueued_something
+	VideoSeen              bool  // Go extension: primary video reached the queue.
 
 	Duration int64 // C: h_duration
 

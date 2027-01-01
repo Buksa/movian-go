@@ -116,6 +116,19 @@ func hlsSegmentOpen(hs *hlsSegment) hlsError {
 	return hlsErrorOK
 }
 
+// Go extension: a complete audio segment at or past the failed one ends a run of
+// failures; a live retry can skip the failed one, a replayed earlier one proves nothing.
+func hlsSegmentComplete(hs *hlsSegment) {
+	hv := hs.Variant
+	hd := hv.Demuxer
+	if hd == &hd.HLS.Audio && hv.CorruptionsLast != 0 &&
+		(!hv.AudioFailureHasSeq || hs.Seq >= hv.AudioFailureSeq) {
+		hv.CorruptionsLast = 0
+		hv.AudioFailureHasSeq = false
+	}
+	hlsSegmentClose(hs)
+}
+
 func hlsSegmentClose(hs *hlsSegment) {
 	if hs.FH == nil {
 		return

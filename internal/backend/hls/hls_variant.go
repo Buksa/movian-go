@@ -339,6 +339,19 @@ func hlsBadVariant(hv *hlsVariant, err hlsError) {
 	now := arch.GetTS()
 
 	h.LastError = err
+	if hd == &h.Audio && hv.CurrentSeg != nil {
+		seq := hv.CurrentSeg.Seq
+		if err == hlsErrorVariantNotFound || err == hlsErrorVariantEmpty {
+			// A playlist reload failed after the current segment completed.
+			seq++
+		}
+		// Keep the furthest failure of a run, so a segment before it cannot end the run.
+		newRun := hv.CorruptionsLast == 0 || hv.CorruptTimer < now-hlsCorruptionPeriodUs
+		if newRun || !hv.AudioFailureHasSeq || seq > hv.AudioFailureSeq {
+			hv.AudioFailureSeq = seq
+			hv.AudioFailureHasSeq = true
+		}
+	}
 
 	hlsTrace(h, "Unable to demux variant %s -- %s",
 		hv.Name, hlserrstr[err])
@@ -352,7 +365,24 @@ func hlsBadVariant(hv *hlsVariant, err hlsError) {
 
 	hlsVariantClose(hv)
 	time.Sleep(100 * time.Millisecond)
-	if hd == &h.Primary && h.ManualQuality &&
+	if hd == &h.Audio {
+		// Go extension: audio variants have distinct IDs; retry the selected track.
+		if hv.CorruptionsLast < 3 {
+			hd.Req = hv
+		} else {
+			hd.Req = nil
+			hd.Current = nil
+			hd.NoFunctionalStreams = true
+			mp := h.MP
+			mp.Mutex.Lock()
+			if mp.HoldFlags&mediacore.MPHoldSync != 0 &&
+				mp.Video.DemuxerFlags&HLSQueueKeyframeSeen != 0 {
+				mp.HoldFlags &^= mediacore.MPHoldSync
+				mediacore.MpSetPlaystatusByHoldLocked(mp, "")
+			}
+			mp.Mutex.Unlock()
+		}
+	} else if hd == &h.Primary && h.ManualQuality &&
 		hv.CorruptionsLast < 3 {
 		hd.Req = hv
 	} else {

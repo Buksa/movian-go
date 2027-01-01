@@ -193,6 +193,11 @@ func hlsCheckBWSwitch(hd *hlsDemuxer) {
 	if hd.BWUpdated == 0 {
 		return
 	}
+	// Go extension: separate audio variants are tracks, not bitrate variants.
+	if hd == &h.Audio {
+		hd.BWUpdated = 0
+		return
+	}
 
 	if hd == &h.Primary {
 		if m := pm(h); m != nil {
@@ -329,6 +334,7 @@ func hlsEventCallback(mp *mediacore.MediaPipe, aux any,
 					panic("streamid == 0")
 				}
 				h.Audio.PendingStream = streamid
+				h.Audio.SelectionPending = true
 			} else if _, ok2 := mystrbegins(est.ID, "hlsv:"); ok2 {
 				return 0
 			}
@@ -483,9 +489,17 @@ func enqueueBuffer(mp *mediacore.MediaPipe, mq *mediacore.MediaQueue,
 		mq.DemuxerFlags |= HLSQueueKeyframeSeen
 	}
 
+	if isVideo {
+		h.VideoSeen = true
+		if h.Audio.Current == nil && !h.Audio.SelectionPending &&
+			h.Audio.PendingStream == h.Audio.CurrentStream {
+			// Go extension: inactive audio must follow the advancing video.
+			h.Audio.SeekToSegment = mediacore.PTSUnset
+		}
+	}
 	if mp.HoldFlags&mediacore.MPHoldSync != 0 &&
 		mp.Video.DemuxerFlags&HLSQueueKeyframeSeen != 0 &&
-		mp.Audio.DemuxerFlags&HLSQueueKeyframeSeen != 0 {
+		(mp.Audio.DemuxerFlags&HLSQueueKeyframeSeen != 0 || h.Audio.NoFunctionalStreams) {
 		mp.HoldFlags &^= mediacore.MPHoldSync
 		mediacore.MpSetPlaystatusByHoldLocked(mp, "")
 	}
@@ -536,9 +550,16 @@ func hlsDemuxerGet(hd *hlsDemuxer) mbRef {
 
 func hlsDemuxerGetAudio(h *hls) mbRef {
 	hd := &h.Audio
+	h.MP.Mutex.Lock()
+	pendingStream := hd.PendingStream
+	selectionPending := hd.SelectionPending
+	hd.SelectionPending = false
+	h.MP.Mutex.Unlock()
 
-	if hd.CurrentStream != hd.PendingStream {
-		hd.CurrentStream = hd.PendingStream
+	if hd.CurrentStream != pendingStream || (hd.NoFunctionalStreams && selectionPending) {
+		hd.NoFunctionalStreams = false
+		hd.CurrentStream = pendingStream
+		hd.Req = nil // Go extension: a track selection overrides a retry.
 
 		var hv *hlsVariant
 		for _, x := range hd.Variants {
@@ -576,6 +597,10 @@ func hlsDemuxerGetAudio(h *hls) mbRef {
 		}
 
 		hd.Current = hv
+		if hv != nil && selectionPending {
+			hv.CorruptionsLast = 0
+			hv.AudioFailureHasSeq = false
+		}
 		hlsFreeMbp(h.MP, &hd.Mb)
 	}
 
@@ -676,6 +701,10 @@ func hlsSeek(h *hls, ts int64) {
 
 	hlsDemuxerSeek(mp, &h.Primary, ts)
 	hlsDemuxerSeek(mp, &h.Audio, ts)
+	// Go extension: a new position starts the audio track's failure run afresh.
+	if hv := h.Audio.Current; hv != nil {
+		hv.CorruptionsLast, hv.AudioFailureHasSeq = 0, false
+	}
 	clearHDSOffset(h)
 	clearTSOffsets(&h.Primary)
 	clearTSOffsets(&h.Audio)
@@ -701,11 +730,15 @@ func hlsPlay(h *hls, mp *mediacore.MediaPipe,
 	h.LastTimestampPresented = mediacore.PTSUnset
 	h.SubScanningDone = false
 	h.EnqueuedSomething = false
+	h.VideoSeen = false
 
 	h.PlaybackPriority = va.Priority
 
 	mp.Video.Stream = 0
 	mp.Audio.Stream = 1
+	mp.Mutex.Lock()
+	h.Audio.PendingStream = 1
+	mp.Mutex.Unlock()
 
 	if va.Flags&backendcore.BackendVideoNoAudio == 0 {
 		mediacore.MpBecomePrimary(mp, pm(h))
@@ -735,15 +768,12 @@ func hlsPlay(h *hls, mp *mediacore.MediaPipe,
 	h.Primary.Current = hlsSelectDefaultVariant(&h.Primary)
 	h.Audio.Current = hlsSelectDefaultVariant(&h.Audio)
 
-	h.Audio.PendingStream = 1
-
 	if va.Flags&backendcore.BackendVideoNoSubtitleScan != 0 {
 		h.SubScanningDone = true
 	}
 
 	for {
-		if h.Primary.NoFunctionalStreams ||
-			h.Audio.NoFunctionalStreams {
+		if h.Primary.NoFunctionalStreams {
 			if h.LastError != hlsErrorOK {
 				return nil, fmt.Errorf("No playable streams -- %s",
 					hlserrstr[h.LastError])
@@ -801,6 +831,9 @@ func hlsPlay(h *hls, mp *mediacore.MediaPipe,
 		}
 
 		if code == codeEOF {
+			if h.Audio.NoFunctionalStreams && !h.VideoSeen {
+				return nil, fmt.Errorf("No playable streams -- %s", hlserrstr[h.LastError])
+			}
 			mp.Mutex.Lock()
 			isEmpty := len(mp.Audio.DataQueue) == 0 &&
 				len(mp.Video.DataQueue) == 0
@@ -818,6 +851,11 @@ func hlsPlay(h *hls, mp *mediacore.MediaPipe,
 		}
 
 		mb := hd.Mb.mb
+		if h.Audio.NoFunctionalStreams && !h.VideoSeen &&
+			mb.DataType == int(mediacore.MBAudio) {
+			hlsFreeMbp(mp, &hd.Mb)
+			continue
+		}
 
 		var mq *mediacore.MediaQueue
 		if mb.DataType == int(mediacore.MBVideo) {
